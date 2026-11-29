@@ -14,6 +14,8 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::{LlamaModelParams, LlamaSplitMode};
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::logit_bias::LlamaLogitBias;
+use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::{LlamaBackendDeviceType, list_llama_ggml_backend_devices};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -1700,7 +1702,7 @@ fn is_dialogue_line(line: &str, is_cjk: bool) -> bool {
 fn split_list_bullet_prefix(line: &str) -> Option<(&str, &str)> {
     let trimmed_start = line.trim_start();
     let indent_len = line.len() - trimmed_start.len();
-    for bullet in ["- ", "* ", "• ", "· "] {
+    for bullet in ["- ", "* ", "• ", "· ", "・ ", "・"] {
         if let Some(body) = trimmed_start.strip_prefix(bullet) {
             let body_trim = body.trim();
             if !body_trim.is_empty()
@@ -1715,6 +1717,69 @@ fn split_list_bullet_prefix(line: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+fn split_changelog_scope_prefix(body: &str) -> Option<(&str, &str)> {
+    let check_scope = |scope: &str| -> bool {
+        if scope.is_empty() || !scope.starts_with(|c: char| c.is_ascii_lowercase()) {
+            return false;
+        }
+        let is_plain_scope = scope.len() <= 20
+            && scope
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '/'));
+        let is_conventional_scope = if let Some((ty, inner_rest)) = scope.split_once('(') {
+            if let Some(inner) = inner_rest.strip_suffix(')') {
+                ty.len() >= 2
+                    && ty.len() <= 12
+                    && ty.chars().all(|c| c.is_ascii_lowercase())
+                    && !inner.is_empty()
+                    && inner.len() <= 24
+                    && inner.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')
+                    })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        is_plain_scope || is_conventional_scope
+    };
+    if let Some(after_stars) = body.strip_prefix("**")
+        && let Some(colon_idx) = after_stars.find(":**")
+        && colon_idx > 0
+        && colon_idx <= 30
+    {
+        let scope = &after_stars[..colon_idx];
+        let after_bold = &after_stars[colon_idx + ":**".len()..];
+        if after_bold.starts_with(' ') && check_scope(scope) {
+            let rest = after_bold.trim_start_matches(' ');
+            if !rest.is_empty() {
+                let prefix_len = body.len() - rest.len();
+                return Some((&body[..prefix_len], rest));
+            }
+        }
+    }
+    let colon_idx = body.find(':')?;
+    if colon_idx == 0 || colon_idx > 30 {
+        return None;
+    }
+    let scope = &body[..colon_idx];
+    let after_colon = &body[colon_idx + 1..];
+    if !after_colon.starts_with(' ') {
+        return None;
+    }
+    let rest = after_colon.trim_start_matches(' ');
+    if rest.is_empty() {
+        return None;
+    }
+    if check_scope(scope) {
+        let prefix_len = body.len() - rest.len();
+        Some((&body[..prefix_len], rest))
+    } else {
+        None
+    }
 }
 
 fn has_structured_multiline_entries(text: &str) -> bool {
@@ -1858,8 +1923,12 @@ fn is_western_abbreviation_before_dot(chars: &[(usize, char)], dot_idx: usize) -
     )
 }
 
-pub fn split_long_paragraph_sentences(text: &str) -> Option<Vec<String>> {
-    if text.chars().count() <= 340 || text.contains('\n') || is_dialogue_segment(text) {
+fn split_paragraph_sentences_inner(
+    text: &str,
+    min_chars: usize,
+    merge_short_tail: bool,
+) -> Option<Vec<String>> {
+    if text.chars().count() <= min_chars || text.contains('\n') || is_dialogue_segment(text) {
         return None;
     }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -1963,7 +2032,12 @@ pub fn split_long_paragraph_sentences(text: &str) -> Option<Vec<String>> {
         let s_len = sent.chars().count();
         if let Some(prev) = grouped.last_mut() {
             let p_len = prev.chars().count();
-            if (p_len < 160 && p_len + 1 + s_len <= 340) || s_len < 60 {
+            let should_merge = if merge_short_tail {
+                (p_len < 160 && p_len + 1 + s_len <= 340) || s_len < 60
+            } else {
+                s_len < 12 || p_len < 12
+            };
+            if should_merge {
                 if !prev.ends_with(['。', '！', '？']) {
                     prev.push(' ');
                 }
@@ -1975,6 +2049,14 @@ pub fn split_long_paragraph_sentences(text: &str) -> Option<Vec<String>> {
     }
 
     (grouped.len() >= 2).then_some(grouped)
+}
+
+pub fn split_long_paragraph_sentences(text: &str) -> Option<Vec<String>> {
+    split_paragraph_sentences_inner(text, 340, true)
+}
+
+pub fn split_paragraph_sentences_for_refinement(text: &str) -> Option<Vec<String>> {
+    split_paragraph_sentences_inner(text, 100, false)
 }
 
 fn join_translated_sentences(parts: &[String], norm_target: &str) -> String {
@@ -2021,6 +2103,26 @@ pub fn looks_like_prompt_echo(source_text: &str, out: &str) -> bool {
         "参考下面的翻译",
         "topic:",
         "主题：",
+        "主题:",
+        "主题为",
+        "主題為",
+        "主題：",
+        "主題:",
+        "トピック：",
+        "トピック:",
+        "背景信息：",
+        "背景信息:",
+        "背景資訊：",
+        "背景資訊:",
+        "背景情報：",
+        "背景情報:",
+        "[背景情報]",
+        "[背景資訊]",
+        "[background information]",
+        "翻訳結果：",
+        "翻譯結果：",
+        "譯文：",
+        "[訳文]",
         "[背景 정보]",
         "[배경 정보]",
     ];
@@ -2165,6 +2267,51 @@ fn is_dnt_glossary_rule(rule: &crate::ai::GlossaryRule, target: &str) -> bool {
     !target.is_empty() && (rule.do_not_translate || target.eq_ignore_ascii_case(rule.source.trim()))
 }
 
+fn should_skip_parenthetical_glossary_replacement(
+    accumulated_out: &str,
+    after: &str,
+    term: &str,
+    target: &str,
+    skip_if_already_target: bool,
+) -> bool {
+    let Some((t_start, t_end)) = find_glossary_match_range(target, term) else {
+        return false;
+    };
+    let t_prefix_no_sp: String = target[..t_start]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let t_suffix_no_sp: String = target[t_end..]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !t_prefix_no_sp.is_empty() {
+        let out_no_sp: String = accumulated_out
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let after_no_sp: String = after
+            .chars()
+            .take(target.chars().count() + 4)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if out_no_sp.ends_with(&t_prefix_no_sp)
+            && (t_suffix_no_sp.is_empty() || after_no_sp.starts_with(&t_suffix_no_sp))
+        {
+            return true;
+        }
+    }
+    let _ = skip_if_already_target;
+    if target.contains('(')
+        && t_prefix_no_sp.contains('(')
+        && accumulated_out.trim_end().ends_with('(')
+        && after.trim_start().starts_with(')')
+    {
+        return true;
+    }
+    false
+}
+
 fn replace_glossary_terms(
     text: &str,
     rule: &crate::ai::GlossaryRule,
@@ -2190,14 +2337,22 @@ fn replace_glossary_terms(
         let mut rest = cur.as_str();
         while let Some((start, end)) = find_glossary_match_range(rest, term) {
             out.push_str(&rest[..start]);
-            if skip_if_already_target
-                && (&rest[start..end] == target || rest[start..].starts_with(target))
+            let after = &rest[end..];
+            if (skip_if_already_target
+                && (&rest[start..end] == target || rest[start..].starts_with(target)))
+                || should_skip_parenthetical_glossary_replacement(
+                    &out,
+                    after,
+                    term,
+                    target,
+                    skip_if_already_target,
+                )
             {
                 out.push_str(&rest[start..end]);
             } else {
                 out.push_str(target);
             }
-            rest = &rest[end..];
+            rest = after;
         }
         out.push_str(rest);
         cur = out;
@@ -2333,20 +2488,43 @@ pub fn apply_glossary_pre_substitute(
     cur
 }
 
+fn infer_korean_particle_batchim_for_term(term: &str) -> Option<bool> {
+    let cleaned = term.trim_end_matches([
+        '》', '』', '」', '〉', '】', '”', '’', '"', '\'', ')', ']', '`',
+    ]);
+    let last_ch = cleaned.chars().last()?;
+    if ('가'..='힣').contains(&last_ch) {
+        return Some(has_korean_final_consonant(last_ch));
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if [
+        "ware", "core", "node", "code", "mode", "api", "cli", "ui", "ux", "cpu", "gpu", "uri",
+        "os", "js", "ts", "css", "https", "tls", "dns", "saas", "k8s",
+    ]
+    .iter()
+    .any(|suf| lower.ends_with(suf))
+        || (matches!(last_ch, 'a' | 'i' | 'o' | 'u' | 'A' | 'I' | 'O' | 'U')
+            && cleaned.chars().any(|c| c.is_ascii_alphabetic()))
+    {
+        return Some(false);
+    }
+    if ["sql", "html", "xml", "yaml", "toml", "url", "ssl", "ttl", "acl", "wsl"]
+        .iter()
+        .any(|suf| lower.ends_with(suf))
+    {
+        return Some(true);
+    }
+    None
+}
+
 fn fix_korean_particle_after_term(text: &str, term: &str) -> String {
     let trimmed_term = term.trim();
     if trimmed_term.is_empty() || !text.contains(trimmed_term) {
         return text.to_string();
     }
-    let last_hangul = trimmed_term
-        .trim_end_matches(['》', '』', '」', '〉', '】', '”', '’', '"', '\'', ')', ']'])
-        .chars()
-        .last()
-        .filter(|c| ('가'..='힣').contains(c));
-    let Some(last_ch) = last_hangul else {
+    let Some(has_batchim) = infer_korean_particle_batchim_for_term(trimmed_term) else {
         return text.to_string();
     };
-    let has_batchim = has_korean_final_consonant(last_ch);
     let mut out = String::with_capacity(text.len() + 8);
     let mut rest = text;
     while let Some(pos) = rest.find(trimmed_term) {
@@ -2391,6 +2569,68 @@ fn fix_korean_particle_after_term(text: &str, term: &str) -> String {
     out
 }
 
+fn glossary_rule_appears_in_output(out: &str, rule: &crate::ai::GlossaryRule, tgt: &str) -> bool {
+    if find_glossary_match_range(out, tgt).is_some() {
+        return true;
+    }
+    let main = rule.source.trim();
+    if !main.is_empty() && find_glossary_match_range(out, main).is_some() {
+        return true;
+    }
+    rule.aliases
+        .iter()
+        .any(|a| !a.trim().is_empty() && find_glossary_match_range(out, a).is_some())
+}
+
+fn recover_corrupted_single_synthetic_dnt_backtick(
+    source_text: &str,
+    out: &mut String,
+    glossary: &[crate::ai::GlossaryRule],
+) {
+    if source_text.contains('`') || out.matches('`').count() != 2 {
+        return;
+    }
+    let mut missing_dnt_targets: Vec<&str> = Vec::new();
+    for rule in glossary {
+        let tgt = glossary_rule_target(rule);
+        if !tgt.is_empty()
+            && is_dnt_glossary_rule(rule, tgt)
+            && !glossary_rule_appears_in_output(out, rule, tgt)
+        {
+            missing_dnt_targets.push(tgt);
+        }
+    }
+    if missing_dnt_targets.len() != 1 {
+        return;
+    }
+    let Some(start) = out.find('`') else {
+        return;
+    };
+    let Some(rel_end) = out[start + 1..].find('`') else {
+        return;
+    };
+    let end = start + 1 + rel_end;
+    let inner = out[start + 1..end].trim();
+    if !inner.is_empty() && inner.chars().count() <= 48 && !inner.contains('\n') {
+        out.replace_range(start..=end, missing_dnt_targets[0]);
+    }
+}
+
+fn has_missing_dnt_glossary_term(
+    out: &str,
+    seg_glossary: &[crate::ai::GlossaryRule],
+) -> bool {
+    if seg_glossary.is_empty() {
+        return false;
+    }
+    seg_glossary.iter().any(|rule| {
+        let tgt = glossary_rule_target(rule);
+        !tgt.is_empty()
+            && is_dnt_glossary_rule(rule, tgt)
+            && find_glossary_match_range(out, tgt).is_none()
+    })
+}
+
 pub fn apply_glossary_post_enforce(
     source_text: &str,
     out: &mut String,
@@ -2410,6 +2650,13 @@ pub fn apply_glossary_post_enforce(
         }
         *out = replace_glossary_terms(out, rule, tgt, true);
         *out = fix_korean_particle_after_term(out, tgt);
+    }
+    recover_corrupted_single_synthetic_dnt_backtick(source_text, out, glossary);
+    for rule in glossary {
+        let tgt = glossary_rule_target(rule);
+        if !tgt.is_empty() {
+            *out = fix_korean_particle_after_term(out, tgt);
+        }
     }
 }
 
@@ -2719,31 +2966,838 @@ impl RepetitionGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryMode {
+    Primary,
+    Stage1Retry,
+    Stage2Clean,
+}
+
+#[allow(dead_code)]
 fn build_sampler(model: &LlamaModel, style: &str) -> LlamaSampler {
-    if style.trim() == "polished" {
-        let (temp, rep_penalty, top_p) = hy_mt2_sampling_params(style);
-        LlamaSampler::chain_simple([
-            LlamaSampler::penalties(model.vocab().n_tokens(), 64, rep_penalty, 0.0, 0.0),
-            LlamaSampler::top_k(20),
-            LlamaSampler::top_p(top_p, 1),
-            LlamaSampler::temp(temp),
-            LlamaSampler::dist(42),
-        ])
-    } else {
-        LlamaSampler::greedy()
+    build_sampler_for_mode(model, style, RetryMode::Primary, &[])
+}
+
+#[allow(dead_code)]
+fn build_retry_sampler(model: &LlamaModel, style: &str) -> LlamaSampler {
+    build_sampler_for_mode(model, style, RetryMode::Stage1Retry, &[])
+}
+
+fn build_sampler_for_mode(
+    model: &LlamaModel,
+    style: &str,
+    mode: RetryMode,
+    banned_tokens: &[LlamaToken],
+) -> LlamaSampler {
+    let is_polished = style.trim() == "polished";
+    let n_vocab = model.vocab().n_tokens();
+    let biases: Vec<LlamaLogitBias> = banned_tokens
+        .iter()
+        .map(|&tok| LlamaLogitBias::new(tok, -10_000.0))
+        .collect();
+    let mut chain = Vec::with_capacity(6);
+    if !biases.is_empty() {
+        chain.push(LlamaSampler::logit_bias(n_vocab, &biases));
+    }
+    match mode {
+        RetryMode::Primary => {
+            if is_polished {
+                let (temp, rep_penalty, top_p) = hy_mt2_sampling_params(style);
+                chain.extend([
+                    LlamaSampler::penalties(n_vocab, 64, rep_penalty, 0.0, 0.0),
+                    LlamaSampler::top_k(20),
+                    LlamaSampler::top_p(top_p, 1),
+                    LlamaSampler::temp(temp),
+                    LlamaSampler::dist(42),
+                ]);
+            } else {
+                chain.push(LlamaSampler::greedy());
+            }
+        }
+        RetryMode::Stage1Retry => {
+            if is_polished {
+                chain.push(LlamaSampler::greedy());
+            } else {
+                chain.extend([
+                    LlamaSampler::penalties(n_vocab, 64, 1.02, 0.0, 0.0),
+                    LlamaSampler::top_k(24),
+                    LlamaSampler::min_p(0.06, 1),
+                    LlamaSampler::temp(0.16),
+                    LlamaSampler::dist(17),
+                ]);
+            }
+        }
+        RetryMode::Stage2Clean => {
+            chain.extend([
+                LlamaSampler::penalties(n_vocab, 64, 1.04, 0.0, 0.0),
+                LlamaSampler::top_k(40),
+                LlamaSampler::min_p(0.01, 1),
+                LlamaSampler::temp(0.35),
+                LlamaSampler::dist(73),
+            ]);
+        }
+    }
+    LlamaSampler::chain_simple(chain)
+}
+
+pub fn piece_produces_utf8_error(pending: &[u8], piece: &[u8]) -> bool {
+    if pending.is_empty() && std::str::from_utf8(piece).is_ok() {
+        return false;
+    }
+    let mut combined = Vec::with_capacity(pending.len() + piece.len());
+    combined.extend_from_slice(pending);
+    combined.extend_from_slice(piece);
+    match std::str::from_utf8(&combined) {
+        Ok(_) => false,
+        Err(e) => e.error_len().is_some(),
     }
 }
 
-fn build_retry_sampler(model: &LlamaModel, style: &str) -> LlamaSampler {
-    if style.trim() == "polished" {
-        LlamaSampler::greedy()
+pub fn update_pending_utf8(pending: &mut Vec<u8>, piece: &[u8]) {
+    if pending.is_empty() {
+        match std::str::from_utf8(piece) {
+            Ok(_) => return,
+            Err(e) if e.error_len().is_none() => {
+                pending.extend_from_slice(&piece[e.valid_up_to()..]);
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    let mut combined = Vec::with_capacity(pending.len() + piece.len());
+    combined.extend_from_slice(pending);
+    combined.extend_from_slice(piece);
+    pending.clear();
+    let mut slice = combined.as_slice();
+    while !slice.is_empty() {
+        match std::str::from_utf8(slice) {
+            Ok(_) => break,
+            Err(e) => {
+                if let Some(err_len) = e.error_len() {
+                    let next = e.valid_up_to() + err_len;
+                    slice = &slice[next.min(slice.len())..];
+                } else {
+                    pending.extend_from_slice(&slice[e.valid_up_to()..]);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub fn output_tail_forms_ko_latin_hybrid(existing_output: &str, piece: &str) -> bool {
+    if piece.is_empty() || !piece.chars().any(|c| c.is_ascii_lowercase()) {
+        return false;
+    }
+    let tail_prev: String = existing_output
+        .chars()
+        .rev()
+        .take(24)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail_prev.contains('`') {
+        let bt_count = existing_output.chars().filter(|&c| c == '`').count();
+        if bt_count % 2 == 1 {
+            return false;
+        }
+    }
+    let combined = format!("{tail_prev}{piece}");
+    let Some(last_tok) = combined.split_whitespace().last() else {
+        return false;
+    };
+    if last_tok.contains("[[")
+        || last_tok.contains("http")
+        || last_tok
+            .chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, '/' | '@' | '_' | '.'))
+    {
+        return false;
+    }
+    let tchars: Vec<char> = last_tok.chars().collect();
+    for k in 0..tchars.len() {
+        if ('\u{AC00}'..='\u{D7A3}').contains(&tchars[k])
+            && k + 2 < tchars.len()
+            && tchars[k + 1].is_ascii_lowercase()
+            && tchars[k + 2].is_ascii_lowercase()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn piece_violates_clean_step_script(
+    pending_utf8: &[u8],
+    piece: &[u8],
+    existing_output: &str,
+    norm_target: &str,
+    src_has_cyrillic: bool,
+    src_has_arabic: bool,
+    src_has_thai: bool,
+) -> bool {
+    let mut combined = Vec::with_capacity(pending_utf8.len() + piece.len());
+    combined.extend_from_slice(pending_utf8);
+    combined.extend_from_slice(piece);
+
+    let (valid_str, tail_incomplete): (&str, &[u8]) = match std::str::from_utf8(&combined) {
+        Ok(s) => (s, &[]),
+        Err(e) => {
+            if e.error_len().is_some() {
+                return false;
+            }
+            let valid = std::str::from_utf8(&combined[..e.valid_up_to()]).unwrap_or("");
+            (valid, &combined[e.valid_up_to()..])
+        }
+    };
+
+    if !tail_incomplete.is_empty() {
+        let b0 = tail_incomplete[0];
+        if !src_has_cyrillic && (0xD0..=0xD3).contains(&b0) {
+            return true;
+        }
+        if !src_has_arabic && (0xD8..=0xDB).contains(&b0) {
+            return true;
+        }
+        if !src_has_thai
+            && tail_incomplete.len() >= 2
+            && b0 == 0xE0
+            && (0xB8..=0xB9).contains(&tail_incomplete[1])
+        {
+            return true;
+        }
+        if norm_target == "Korean"
+            && tail_incomplete.len() >= 2
+            && b0 == 0xE3
+            && (0x81..=0x83).contains(&tail_incomplete[1])
+        {
+            return true;
+        }
+        if norm_target == "English"
+            && ((b0 == 0xEA && tail_incomplete.len() >= 2 && tail_incomplete[1] >= 0xB0)
+                || (0xEB..=0xEC).contains(&b0)
+                || (b0 == 0xED && tail_incomplete.len() >= 2 && tail_incomplete[1] <= 0x9E))
+        {
+            return true;
+        }
+    }
+
+    for ch in valid_str.chars() {
+        if ('\u{0400}'..='\u{04FF}').contains(&ch) && !src_has_cyrillic {
+            return true;
+        }
+        if ('\u{0600}'..='\u{06FF}').contains(&ch) && !src_has_arabic {
+            return true;
+        }
+        if ('\u{0E00}'..='\u{0E7F}').contains(&ch) && !src_has_thai {
+            return true;
+        }
+        if norm_target == "English" && ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
+            return true;
+        }
+    }
+    if norm_target == "Korean" {
+        if valid_str.chars().any(|ch| {
+            ('\u{3040}'..='\u{30FA}').contains(&ch)
+                || ('\u{30FC}'..='\u{30FF}').contains(&ch)
+                || ('\u{FF65}'..='\u{FF9F}').contains(&ch)
+        }) {
+            return true;
+        }
+        if output_tail_forms_ko_latin_hybrid(existing_output, valid_str) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_valid_utf8_token(
+    ctx: &llama_cpp_2::context::LlamaContext<'_>,
+    model: &LlamaModel,
+    sampler: &mut LlamaSampler,
+    logit_idx: i32,
+    pending_utf8: &[u8],
+    piece_buf: &mut Vec<u8>,
+    existing_output: &str,
+    enforce_clean_script: bool,
+    norm_target: &str,
+    src_has_cyrillic: bool,
+    src_has_arabic: bool,
+    src_has_thai: bool,
+) -> (LlamaToken, Option<LlamaToken>) {
+    let vocab = model.vocab();
+    let token = sampler.sample(ctx, logit_idx);
+    if vocab.is_eog(token) {
+        return (token, None);
+    }
+    piece_buf.clear();
+    let _ = vocab.token_to_piece_into(token, piece_buf, false, None);
+    let is_bad = |buf: &[u8]| {
+        piece_produces_utf8_error(pending_utf8, buf)
+            || (enforce_clean_script
+                && piece_violates_clean_step_script(
+                    pending_utf8,
+                    buf,
+                    existing_output,
+                    norm_target,
+                    src_has_cyrillic,
+                    src_has_arabic,
+                    src_has_thai,
+                ))
+    };
+    if !is_bad(piece_buf) {
+        sampler.accept(token);
+        return (token, None);
+    }
+    let first_bad = token;
+    let first_bad_utf8 = piece_produces_utf8_error(pending_utf8, piece_buf).then_some(first_bad);
+    let n_vocab = vocab.n_tokens();
+    let mut step_banned = vec![first_bad];
+    for _ in 0..24 {
+        let mut data_array = ctx.token_data_array_ith(logit_idx);
+        let biases: Vec<LlamaLogitBias> = step_banned
+            .iter()
+            .map(|&t| LlamaLogitBias::new(t, -10_000.0))
+            .collect();
+        let mut bias_sampler = LlamaSampler::logit_bias(n_vocab, &biases);
+        bias_sampler.apply(&mut data_array);
+        let alt = data_array.sample_token_greedy();
+        if vocab.is_eog(alt) {
+            sampler.accept(alt);
+            return (alt, first_bad_utf8);
+        }
+        piece_buf.clear();
+        let _ = vocab.token_to_piece_into(alt, piece_buf, false, None);
+        if !is_bad(piece_buf) {
+            sampler.accept(alt);
+            return (alt, first_bad_utf8);
+        }
+        if !step_banned.contains(&alt) {
+            step_banned.push(alt);
+        } else {
+            break;
+        }
+    }
+    sampler.accept(token);
+    piece_buf.clear();
+    let _ = vocab.token_to_piece_into(token, piece_buf, false, None);
+    (token, first_bad_utf8)
+}
+
+fn find_unparenthesized_hanzi_glitch_chars(candidate: &str) -> Vec<char> {
+    let mut bad = Vec::new();
+    let mut run = Vec::new();
+    let mut in_bt = false;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let flush_run = |run: &mut Vec<char>, bad: &mut Vec<char>| {
+        if run.len() >= 2 {
+            for &ch in run.iter() {
+                if !bad.contains(&ch) {
+                    bad.push(ch);
+                }
+            }
+        }
+        run.clear();
+    };
+    for ch in candidate.chars() {
+        if ch == '`' {
+            flush_run(&mut run, &mut bad);
+            in_bt = !in_bt;
+            continue;
+        }
+        if in_bt {
+            continue;
+        }
+        match ch {
+            '(' | '（' => {
+                flush_run(&mut run, &mut bad);
+                paren_depth += 1;
+                continue;
+            }
+            ')' | '）' => {
+                flush_run(&mut run, &mut bad);
+                paren_depth = paren_depth.saturating_sub(1);
+                continue;
+            }
+            '[' => {
+                flush_run(&mut run, &mut bad);
+                bracket_depth += 1;
+                continue;
+            }
+            ']' => {
+                flush_run(&mut run, &mut bad);
+                bracket_depth = bracket_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if paren_depth == 0
+            && bracket_depth == 0
+            && (('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch))
+        {
+            run.push(ch);
+        } else {
+            flush_run(&mut run, &mut bad);
+        }
+    }
+    flush_run(&mut run, &mut bad);
+    bad
+}
+
+fn collect_script_glitch_ban_tokens(
+    model: &LlamaModel,
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+) -> Vec<LlamaToken> {
+    let mut bad_chars: Vec<char> = Vec::new();
+    let mut bad_hybrid_tails: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<char>, ch: char| {
+        if !list.contains(&ch) {
+            list.push(ch);
+        }
+    };
+    if norm_target == "Korean" {
+        let src_has_hanzi = has_hanzi_chars(source_text);
+        let chars: Vec<char> = candidate.chars().collect();
+        for (idx, &ch) in chars.iter().enumerate() {
+            if ('\u{3040}'..='\u{30FA}').contains(&ch)
+                || ('\u{30FC}'..='\u{30FF}').contains(&ch)
+                || ('\u{FF65}'..='\u{FF9F}').contains(&ch)
+            {
+                push_unique(&mut bad_chars, ch);
+            } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+                || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+            {
+                let adj_hangul = (idx > 0 && ('\u{AC00}'..='\u{D7A3}').contains(&chars[idx - 1]))
+                    || (idx + 1 < chars.len()
+                        && ('\u{AC00}'..='\u{D7A3}').contains(&chars[idx + 1]));
+                if !src_has_hanzi || adj_hangul {
+                    push_unique(&mut bad_chars, ch);
+                }
+            }
+        }
+        for ch in find_unparenthesized_hanzi_glitch_chars(candidate) {
+            push_unique(&mut bad_chars, ch);
+        }
+        let clean_for_hybrid = unwrap_inline_markers_for_shortcut(
+            &strip_urls_and_marker_ids_for_numbers(candidate),
+        );
+        let src_lower_words: std::collections::HashSet<String> = source_text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        for raw_tok in clean_for_hybrid.split_whitespace() {
+            if raw_tok.contains('`') || raw_tok.contains("[[") {
+                continue;
+            }
+            let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric());
+            if tok.is_empty()
+                || tok
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || matches!(c, '/' | '@' | '_' | '.'))
+            {
+                continue;
+            }
+            let tchars: Vec<char> = tok.chars().collect();
+            let mut k = 0usize;
+            while k < tchars.len() {
+                if ('\u{AC00}'..='\u{D7A3}').contains(&tchars[k])
+                    && k + 2 < tchars.len()
+                    && tchars[k + 1].is_ascii_lowercase()
+                    && tchars[k + 2].is_ascii_lowercase()
+                {
+                    let start_tail = k + 1;
+                    let mut end_tail = start_tail;
+                    while end_tail < tchars.len() && tchars[end_tail].is_ascii_lowercase() {
+                        end_tail += 1;
+                    }
+                    let tail: String = tchars[start_tail..end_tail].iter().collect();
+                    if tail.len() >= 2 && !bad_hybrid_tails.contains(&tail) {
+                        bad_hybrid_tails.push(tail);
+                    }
+                    k = end_tail;
+                    continue;
+                }
+                if tchars[k].is_ascii_lowercase() {
+                    let start = k;
+                    while k < tchars.len() && tchars[k].is_ascii_lowercase() {
+                        k += 1;
+                    }
+                    if start == 0
+                        && k - start >= 2
+                        && k < tchars.len()
+                        && ('\u{AC00}'..='\u{D7A3}').contains(&tchars[k])
+                    {
+                        let prefix: String = tchars[start..k].iter().collect();
+                        let tail: String = tchars[k..].iter().collect();
+                        let is_ko_particle = [
+                            "은", "는", "이", "가", "을", "를", "의", "에", "로", "으로",
+                            "과", "와", "도", "만", "라", "다", "야", "랑", "이랑",
+                            "까지", "부터", "처럼", "보다", "이나", "나", "서", "께",
+                        ]
+                        .iter()
+                        .any(|p| tail == *p || tail.starts_with(p));
+                        if !is_ko_particle
+                            && !src_lower_words.contains(&prefix)
+                            && !bad_hybrid_tails.contains(&prefix)
+                        {
+                            bad_hybrid_tails.push(prefix);
+                        }
+                    }
+                    continue;
+                }
+                k += 1;
+            }
+        }
+    } else if norm_target == "English" {
+        for ch in candidate.chars() {
+            if ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
+                push_unique(&mut bad_chars, ch);
+            }
+        }
+    } else if norm_target == "Japanese" {
+        let src_has_hangul = source_text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        if !src_has_hangul {
+            for ch in candidate.chars() {
+                if ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
+                    push_unique(&mut bad_chars, ch);
+                }
+            }
+        }
+    } else if matches!(norm_target, "Chinese" | "Traditional Chinese") {
+        let src_has_hangul = source_text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let src_has_kana = source_text
+            .chars()
+            .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{FF65}'..='\u{FF9F}').contains(&c));
+        for ch in candidate.chars() {
+            if (!src_has_hangul && ('\u{AC00}'..='\u{D7A3}').contains(&ch))
+                || (!src_has_kana
+                    && (('\u{3040}'..='\u{30FF}').contains(&ch)
+                        || ('\u{FF65}'..='\u{FF9F}').contains(&ch)))
+            {
+                push_unique(&mut bad_chars, ch);
+            }
+        }
+    }
+    if bad_chars.is_empty() && bad_hybrid_tails.is_empty() {
+        return Vec::new();
+    }
+    let vocab = model.vocab();
+    let n_vocab = vocab.n_tokens();
+    let mut out = Vec::new();
+    let mut buf = Vec::with_capacity(32);
+    for id in 0..n_vocab {
+        buf.clear();
+        let tok = LlamaToken(id);
+        let _ = vocab.token_to_piece_into(tok, &mut buf, false, None);
+        if let Ok(piece) = std::str::from_utf8(&buf) {
+            let char_hit = !bad_chars.is_empty() && piece.chars().any(|c| bad_chars.contains(&c));
+            let hybrid_hit = !bad_hybrid_tails.is_empty()
+                && bad_hybrid_tails.iter().any(|suf| {
+                    piece == suf
+                        || (piece
+                            .chars()
+                            .next()
+                            .is_some_and(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+                            && piece.ends_with(suf.as_str()))
+                });
+            if char_hit || hybrid_hit {
+                out.push(tok);
+                if out.len() >= 512 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_untranslated_residue_ban_tokens(
+    model: &LlamaModel,
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+) -> Vec<LlamaToken> {
+    if !matches!(
+        norm_target,
+        "Korean" | "Japanese" | "Chinese" | "Traditional Chinese"
+    ) || norm_target == "English"
+        || has_cjk_or_kana(source_text)
+    {
+        return Vec::new();
+    }
+    let clean_src_prose = strip_parenthetical_metadata_for_audit(
+        &strip_urls_and_marker_ids_for_numbers(&strip_backtick_and_prefix_for_residue(source_text)),
+    );
+    let clean_cand = unwrap_inline_markers_for_shortcut(&strip_urls_and_marker_ids_for_numbers(
+        &strip_backtick_and_prefix_for_residue(candidate),
+    ));
+    let track_ascii_dq = clean_cand.chars().filter(|&c| c == '"').count() % 2 == 0;
+    let mut unquoted = String::with_capacity(clean_cand.len());
+    let mut in_ascii_dq = false;
+    let mut dq_depth = 0usize;
+    let mut sq_depth = 0usize;
+    let mut paren_depth = 0usize;
+    for ch in clean_cand.chars() {
+        match ch {
+            '"' if track_ascii_dq => in_ascii_dq = !in_ascii_dq,
+            '“' | '「' => dq_depth += 1,
+            '”' | '」' => dq_depth = dq_depth.saturating_sub(1),
+            '‘' | '『' | '《' => sq_depth += 1,
+            '’' | '』' | '》' => sq_depth = sq_depth.saturating_sub(1),
+            '(' | '（' => paren_depth += 1,
+            ')' | '）' => paren_depth = paren_depth.saturating_sub(1),
+            _ if !in_ascii_dq && dq_depth == 0 && sq_depth == 0 && paren_depth == 0 => {
+                unquoted.push(ch);
+            }
+            _ => {}
+        }
+    }
+    let src_lower = clean_src_prose.to_ascii_lowercase();
+    let has_target_script = match norm_target {
+        "Korean" => unquoted.chars().any(|c| ('가'..='힣').contains(&c)),
+        "Japanese" => unquoted
+            .chars()
+            .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+        _ => has_hanzi_chars(&unquoted),
+    };
+    let mut bad_words: Vec<String> = Vec::new();
+    let mut lower_streak: Vec<String> = Vec::new();
+    for raw_tok in unquoted.split_whitespace() {
+        if raw_tok.contains("[[")
+            || raw_tok
+                .chars()
+                .any(|c| c.is_ascii_digit() || matches!(c, '@' | '/' | '.' | '_' | ':'))
+        {
+            lower_streak.clear();
+            continue;
+        }
+        let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+        let valid_lower = tok.len() >= 3
+            && tok.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            && tok.chars().any(|c| c.is_ascii_lowercase())
+            && !tok.contains("--");
+        if valid_lower && src_lower.contains(tok) {
+            if !has_target_script && !bad_words.contains(&tok.to_string()) {
+                bad_words.push(tok.to_string());
+            }
+            lower_streak.push(tok.to_string());
+            if lower_streak.len() >= 2 {
+                let a = &lower_streak[lower_streak.len() - 2];
+                let b = &lower_streak[lower_streak.len() - 1];
+                let phrase = format!("{a} {b}");
+                if src_lower.contains(&phrase) {
+                    for w in [a, b] {
+                        if !bad_words.contains(w) {
+                            bad_words.push(w.clone());
+                        }
+                    }
+                }
+            }
+            if bad_words.len() >= 6 {
+                break;
+            }
+        } else {
+            lower_streak.clear();
+        }
+    }
+    if bad_words.is_empty() {
+        return Vec::new();
+    }
+    let vocab = model.vocab();
+    let n_vocab = vocab.n_tokens();
+    let mut out = Vec::new();
+    let mut buf = Vec::with_capacity(32);
+    for id in 0..n_vocab {
+        buf.clear();
+        let tok = LlamaToken(id);
+        let _ = vocab.token_to_piece_into(tok, &mut buf, false, None);
+        if let Ok(piece) = std::str::from_utf8(&buf) {
+            let trimmed = piece.strip_prefix(' ').unwrap_or(piece);
+            if bad_words.iter().any(|w| trimmed.eq_ignore_ascii_case(w)) {
+                out.push(tok);
+                if out.len() >= 128 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_repeated_line_ban_tokens(
+    model: &LlamaModel,
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+) -> Vec<LlamaToken> {
+    let mut duplicated_spans: Vec<String> = Vec::new();
+    let cand_no_bt = strip_backtick_and_prefix_for_residue(candidate);
+    let mut seen_clauses: Vec<String> = Vec::new();
+    for raw_clause in cand_no_bt.split(['.', '!', '?', '。', '\n']) {
+        let trimmed_q = raw_clause.trim().trim_matches(|c: char| {
+            matches!(c, '"' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』')
+        });
+        let clause = trimmed_q.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clause.chars().count() < 14 {
+            continue;
+        }
+        if seen_clauses.contains(&clause) && !source_text.contains(&clause) {
+            if !duplicated_spans.contains(&clause) {
+                duplicated_spans.push(clause.clone());
+            }
+        } else {
+            seen_clauses.push(clause);
+        }
+    }
+    let src_lines_norm: Vec<String> = source_text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut seen_lines: Vec<String> = Vec::new();
+    for raw_line in candidate.lines() {
+        let line = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.chars().count() < 10 {
+            continue;
+        }
+        if seen_lines.contains(&line) {
+            let src_line_dups = src_lines_norm
+                .iter()
+                .filter(|sl| sl.eq_ignore_ascii_case(&line))
+                .count();
+            if src_line_dups < 2 && !duplicated_spans.contains(&line) {
+                duplicated_spans.push(line.clone());
+            }
+        } else {
+            seen_lines.push(line);
+        }
+    }
+    if duplicated_spans.is_empty() {
+        return Vec::new();
+    }
+
+    let src_lower = source_text.to_ascii_lowercase();
+    let mut distinctive: Vec<String> = Vec::new();
+    for span in &duplicated_spans {
+        if matches!(norm_target, "Korean") {
+            for raw_tok in span.split_whitespace() {
+                if raw_tok.contains("[[") || raw_tok.contains('`') {
+                    continue;
+                }
+                let clean = raw_tok.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '`' | '\''
+                            | '"'
+                            | '“'
+                            | '”'
+                            | '‘'
+                            | '’'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | ':'
+                            | ';'
+                            | ','
+                            | '.'
+                            | '!'
+                            | '?'
+                            | '-'
+                    )
+                });
+                let hangul_cnt = clean.chars().filter(|c| ('\u{AC00}'..='\u{D7A3}').contains(c)).count();
+                if hangul_cnt >= 2
+                    && !source_text.contains(clean)
+                    && !distinctive.contains(&clean.to_string())
+                {
+                    distinctive.push(clean.to_string());
+                }
+            }
+        } else if matches!(norm_target, "Japanese" | "Chinese" | "Traditional Chinese") {
+            let mut run = String::new();
+            let push_run = |r: &mut String, out: &mut Vec<String>| {
+                if r.chars().count() >= 2 && !source_text.contains(r.as_str()) && !out.contains(r) {
+                    out.push(r.clone());
+                }
+                r.clear();
+            };
+            for ch in span.chars() {
+                if ('\u{3040}'..='\u{30FF}').contains(&ch)
+                    || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+                {
+                    run.push(ch);
+                } else {
+                    push_run(&mut run, &mut distinctive);
+                }
+            }
+            push_run(&mut run, &mut distinctive);
+        } else {
+            for raw_tok in span.split_whitespace() {
+                let clean = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                if clean.len() >= 4
+                    && clean.chars().all(|c| c.is_ascii_alphabetic())
+                    && !src_lower.contains(&clean.to_ascii_lowercase())
+                    && !distinctive.contains(&clean.to_string())
+                {
+                    distinctive.push(clean.to_string());
+                }
+            }
+        }
+    }
+    if distinctive.is_empty() {
+        return Vec::new();
+    }
+    distinctive.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    distinctive.truncate(4);
+
+    let vocab = model.vocab();
+    let n_vocab = vocab.n_tokens();
+    let mut exact_or_long: Vec<LlamaToken> = Vec::new();
+    let mut short_stem: Vec<LlamaToken> = Vec::new();
+    let mut buf = Vec::with_capacity(32);
+    for id in 0..n_vocab {
+        buf.clear();
+        let tok = LlamaToken(id);
+        let _ = vocab.token_to_piece_into(tok, &mut buf, false, None);
+        if let Ok(piece) = std::str::from_utf8(&buf) {
+            let trimmed = piece.strip_prefix(' ').unwrap_or(piece);
+            let t_chars = trimmed.chars().count();
+            if t_chars < 2 {
+                continue;
+            }
+            let long_hit = distinctive.iter().any(|w| {
+                if norm_target == "English" {
+                    trimmed.eq_ignore_ascii_case(w)
+                } else {
+                    trimmed == w || (w.starts_with(trimmed) && t_chars >= 3)
+                }
+            });
+            if long_hit {
+                exact_or_long.push(tok);
+                if exact_or_long.len() >= 128 {
+                    break;
+                }
+            } else if norm_target != "English"
+                && distinctive.iter().any(|w| w.starts_with(trimmed) && t_chars == 2)
+                && short_stem.len() < 48
+            {
+                short_stem.push(tok);
+            }
+        }
+    }
+    if !exact_or_long.is_empty() {
+        exact_or_long
     } else {
-        LlamaSampler::chain_simple([
-            LlamaSampler::penalties(model.vocab().n_tokens(), 64, 1.06, 0.0, 0.0),
-            LlamaSampler::min_p(0.06, 1),
-            LlamaSampler::temp(0.28),
-            LlamaSampler::dist(17),
-        ])
+        short_stem
     }
 }
 
@@ -2756,32 +3810,197 @@ pub struct ConfidenceSummary {
 
 impl ConfidenceSummary {
     pub fn is_low_confidence(self, source_chars: usize) -> bool {
-        source_chars >= 48
+        source_chars >= 24
             && self.token_count >= 12
-            && (self.avg_logprob < -0.155 || self.min_win4_logprob < -0.90)
+            && (self.avg_logprob < -0.19 || self.min_win4_logprob < -0.98)
     }
 
     pub fn quality_score(self) -> f32 {
-        self.avg_logprob + 0.25 * self.min_win4_logprob
+        self.avg_logprob + 0.30 * self.min_win4_logprob
     }
 }
 
-pub fn has_unexpected_script_glitch(source_text: &str, candidate: &str, norm_target: &str) -> bool {
-    if norm_target == "Korean" && !has_cjk_or_kana(source_text) {
-        let chars: Vec<char> = candidate.chars().collect();
-        for (i, &c) in chars.iter().enumerate() {
-            if ('\u{3040}'..='\u{30FF}').contains(&c) {
-                return true;
-            }
-            if ('\u{4E00}'..='\u{9FFF}').contains(&c) {
-                let adj_hangul = (i > 0 && ('\u{AC00}'..='\u{D7A3}').contains(&chars[i - 1]))
-                    || (i + 1 < chars.len() && ('\u{AC00}'..='\u{D7A3}').contains(&chars[i + 1]));
-                if adj_hangul {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputQualityReport {
+    pub script_glitch: bool,
+    pub marker_or_numeric_loss: bool,
+    pub korean_grammar_or_register_defect: bool,
+    pub repetition_or_truncation: bool,
+    pub untranslated_prose_residue: bool,
+}
+
+impl OutputQualityReport {
+    pub fn defect_count(self) -> u8 {
+        (self.script_glitch as u8) * 3
+            + (self.marker_or_numeric_loss as u8) * 2
+            + (self.korean_grammar_or_register_defect as u8) * 2
+            + (self.repetition_or_truncation as u8) * 2
+            + (self.untranslated_prose_residue as u8) * 2
+    }
+
+    pub fn has_any_defect(self) -> bool {
+        self.defect_count() > 0
+    }
+}
+
+fn has_hanzi_chars(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+fn has_orphan_lowercase_ascii_word(source_text: &str, candidate: &str) -> bool {
+    let clean_cand = strip_urls_and_marker_ids_for_numbers(candidate);
+    let src_lower = source_text.to_ascii_lowercase();
+    let chars: Vec<char> = clean_cand.chars().collect();
+    let mut i = 0usize;
+    let mut in_backticks = false;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            in_backticks = !in_backticks;
+            i += 1;
+            continue;
+        }
+        if in_backticks || !chars[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let prev_sep = i > 0 && matches!(chars[i - 1], '-' | '_' | '.' | '/' | '@' | ':');
+        let mut j = i;
+        while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        let next_sep = j < chars.len() && matches!(chars[j], '-' | '_' | '.' | '/' | '@');
+        if !prev_sep && !next_sep && (j - i) >= 4 {
+            let slice = &chars[i..j];
+            if slice.iter().all(|c| c.is_ascii_lowercase()) {
+                let word: String = slice.iter().collect();
+                if !src_lower.contains(&word) {
                     return true;
                 }
             }
         }
+        i = j;
+    }
+    false
+}
+
+pub fn has_unexpected_script_glitch(source_text: &str, candidate: &str, norm_target: &str) -> bool {
+    if candidate.contains('\u{FFFD}') {
+        return true;
+    }
+    let src_has_cyrillic = source_text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let src_has_arabic = source_text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+    let src_has_thai = source_text.chars().any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c));
+    for ch in candidate.chars() {
+        if ('\u{0400}'..='\u{04FF}').contains(&ch) && !src_has_cyrillic {
+            return true;
+        }
+        if ('\u{0600}'..='\u{06FF}').contains(&ch) && !src_has_arabic {
+            return true;
+        }
+        if ('\u{0E00}'..='\u{0E7F}').contains(&ch) && !src_has_thai {
+            return true;
+        }
+    }
+
+    if matches!(
+        norm_target,
+        "Korean" | "Japanese" | "Chinese" | "Traditional Chinese"
+    ) && has_orphan_lowercase_ascii_word(source_text, candidate)
+    {
+        return true;
+    }
+
+    if norm_target == "Korean" {
+        let src_has_hanzi = has_hanzi_chars(source_text);
+        let chars: Vec<char> = candidate.chars().collect();
+        for (idx, &ch) in chars.iter().enumerate() {
+            if ('\u{3040}'..='\u{30FA}').contains(&ch)
+                || ('\u{30FC}'..='\u{30FF}').contains(&ch)
+                || ('\u{FF65}'..='\u{FF9F}').contains(&ch)
+            {
+                return true;
+            }
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ('\u{3400}'..='\u{4DBF}').contains(&ch) {
+                let adj_hangul = (idx > 0 && ('\u{AC00}'..='\u{D7A3}').contains(&chars[idx - 1]))
+                    || (idx + 1 < chars.len()
+                        && ('\u{AC00}'..='\u{D7A3}').contains(&chars[idx + 1]));
+                if !src_has_hanzi || adj_hangul {
+                    return true;
+                }
+            }
+        }
+        // Catch broken Hangul+Latin transliteration hybrids (e.g. `메르크le`, `오픈wheel`, `dot파일`).
+        let clean_for_hybrid = unwrap_inline_markers_for_shortcut(
+            &strip_urls_and_marker_ids_for_numbers(candidate),
+        );
+        let src_lower_words: std::collections::HashSet<String> = source_text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        for raw_tok in clean_for_hybrid.split_whitespace() {
+            if raw_tok.contains('`') || raw_tok.contains("[[") {
+                continue;
+            }
+            let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric());
+            if tok.is_empty()
+                || tok
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || matches!(c, '/' | '@' | '_' | '.'))
+            {
+                continue;
+            }
+            let tchars: Vec<char> = tok.chars().collect();
+            let mut k = 0usize;
+            while k < tchars.len() {
+                if ('\u{AC00}'..='\u{D7A3}').contains(&tchars[k])
+                    && k + 2 < tchars.len()
+                    && tchars[k + 1].is_ascii_lowercase()
+                    && tchars[k + 2].is_ascii_lowercase()
+                {
+                    return true;
+                }
+                if tchars[k].is_ascii_lowercase() {
+                    let start = k;
+                    while k < tchars.len() && tchars[k].is_ascii_lowercase() {
+                        k += 1;
+                    }
+                    if start == 0
+                        && k - start >= 2
+                        && k < tchars.len()
+                        && ('\u{AC00}'..='\u{D7A3}').contains(&tchars[k])
+                    {
+                        let prefix: String = tchars[start..k].iter().collect();
+                        let tail: String = tchars[k..].iter().collect();
+                        let is_ko_particle = [
+                            "은", "는", "이", "가", "을", "를", "의", "에", "로", "으로",
+                            "과", "와", "도", "만", "라", "다", "야", "랑", "이랑",
+                            "까지", "부터", "처럼", "보다", "이나", "나", "서", "께",
+                        ]
+                        .iter()
+                        .any(|p| tail == *p || tail.starts_with(p));
+                        if !is_ko_particle && !src_lower_words.contains(&prefix) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                k += 1;
+            }
+        }
+        if !find_unparenthesized_hanzi_glitch_chars(candidate).is_empty() {
+            return true;
+        }
+    } else if norm_target == "English" {
+        if candidate.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)) {
+            return true;
+        }
     } else if norm_target == "Japanese" {
+        let src_has_hangul = source_text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        if !src_has_hangul && candidate.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)) {
+            return true;
+        }
         let chars: Vec<char> = candidate.chars().collect();
         let mut i = 0usize;
         while i + 3 < chars.len() {
@@ -2799,10 +4018,731 @@ pub fn has_unexpected_script_glitch(source_text: &str, candidate: &str, norm_tar
             }
             i += 1;
         }
+    } else if matches!(norm_target, "Chinese" | "Traditional Chinese") {
+        let src_has_hangul = source_text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let src_has_kana = source_text
+            .chars()
+            .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{FF65}'..='\u{FF9F}').contains(&c));
+        for ch in candidate.chars() {
+            if ('\u{AC00}'..='\u{D7A3}').contains(&ch) && !src_has_hangul {
+                return true;
+            }
+            if (('\u{3040}'..='\u{30FF}').contains(&ch) || ('\u{FF65}'..='\u{FF9F}').contains(&ch))
+                && !src_has_kana
+            {
+                return true;
+            }
+        }
     }
     false
 }
 
+fn strip_urls_and_marker_ids_for_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '>' | '」' | '』'))
+                .unwrap_or(rest.len());
+            out.push(' ');
+            rest = &rest[end..];
+            continue;
+        }
+        if rest.starts_with("[[") {
+            if let Some(pipe) = rest[2..].find('|') {
+                let id_part = &rest[2..2 + pipe];
+                if !id_part.is_empty() && id_part.chars().all(|c| c.is_ascii_digit()) {
+                    out.push(' ');
+                    rest = &rest[2 + pipe + 1..];
+                    continue;
+                }
+            }
+            if let Some(img_end) = rest[2..].find("]]") {
+                let inner = &rest[2..2 + img_end];
+                if inner.starts_with("img") {
+                    out.push(' ');
+                    rest = &rest[2 + img_end + 2..];
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+pub fn has_numeric_or_marker_loss(source_text: &str, candidate: &str) -> bool {
+    // 1. Check inline markers `[[N|...]]` and `[[imgN]]`
+    let mut scan = source_text;
+    while let Some(start) = scan.find("[[") {
+        let after = &scan[start + 2..];
+        if let Some(end) = find_matching_double_bracket_close(after) {
+            let inner = &after[..end];
+            if let Some((id_str, _)) = inner.split_once('|') {
+                let id_t = id_str.trim();
+                if !id_t.is_empty() && id_t.chars().all(|c| c.is_ascii_digit()) {
+                    let needle = format!("[[{id_t}|");
+                    if !candidate.contains(&needle) {
+                        return true;
+                    }
+                }
+            } else if inner.starts_with("img") {
+                let token = format!("[[{inner}]]");
+                if !candidate.contains(&token) {
+                    return true;
+                }
+            }
+            scan = &after[end + 2..];
+        } else {
+            break;
+        }
+    }
+
+    // 2. Check key multi-digit / decimal numeric literals outside markers & URLs
+    let clean_src = strip_urls_and_marker_ids_for_numbers(source_text);
+    let cand_flat: String = strip_urls_and_marker_ids_for_numbers(candidate)
+        .chars()
+        .filter(|&c| c != ',')
+        .collect();
+    let bytes = clean_src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit()
+                    || ((bytes[end] == b'.' || bytes[end] == b',')
+                        && end + 1 < bytes.len()
+                        && bytes[end + 1].is_ascii_digit()))
+            {
+                end += 1;
+            }
+            let raw_tok = &clean_src[start..end];
+            let norm_tok: String = raw_tok.chars().filter(|&c| c != ',').collect();
+            let digit_len = norm_tok.chars().filter(|c| c.is_ascii_digit()).count();
+            if digit_len >= 2 || norm_tok.contains('.') {
+                if !cand_flat.contains(&norm_tok) {
+                    let tail_lower = clean_src[end..].trim_start().to_ascii_lowercase();
+                    let scaled_ok = if let Ok(val) = norm_tok.parse::<f64>() {
+                        if tail_lower.starts_with("billion") {
+                            let eok = (val * 10.0).round() as u64;
+                            cand_flat.contains(&format!("{eok}억"))
+                                || cand_flat.contains(&format!("{eok} 억"))
+                        } else if tail_lower.starts_with("million") {
+                            let man = (val * 100.0).round() as u64;
+                            cand_flat.contains(&format!("{man}만"))
+                        } else if !norm_tok.contains('.')
+                            && let Ok(n_int) = norm_tok.parse::<u64>()
+                        {
+                            (n_int >= 10_000
+                                && n_int % 10_000 == 0
+                                && (cand_flat.contains(&format!("{}만", n_int / 10_000))
+                                    || cand_flat.contains(&format!("{} 만", n_int / 10_000))
+                                    || cand_flat.contains(&format!("{}万", n_int / 10_000))))
+                                || (n_int >= 1_000_000
+                                    && n_int % 1_000_000 == 0
+                                    && cand_flat.contains(&format!("{}백만", n_int / 1_000_000)))
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !scaled_ok {
+                        return true;
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn strip_double_and_single_quotes_for_audit(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_dq = false;
+    let mut in_sq = false;
+    for ch in text.chars() {
+        match ch {
+            '“' | '「' => {
+                in_dq = true;
+            }
+            '”' | '」' => {
+                in_dq = false;
+            }
+            '‘' | '『' => {
+                in_sq = true;
+            }
+            '’' | '』' => {
+                in_sq = false;
+            }
+            _ if !in_dq && !in_sq => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn source_has_prohibition_or_request(source_text: &str) -> bool {
+    if let Some((_, body)) = split_list_bullet_prefix(source_text) {
+        let is_changelog_bullet = split_changelog_scope_prefix(body).is_some()
+            || body.starts_with('[')
+            || body.starts_with("\\[")
+            || source_text.contains("(#")
+            || source_text.contains("([#")
+            || source_text.contains("/pull/")
+            || source_text.contains("/issues/")
+            || source_text.contains("/commit/");
+        if is_changelog_bullet {
+            return false;
+        }
+    }
+    let src_lower = source_text.to_ascii_lowercase();
+    [
+        "please",
+        "do not",
+        "don't",
+        "never use",
+        "never do",
+        "never run",
+        "never call",
+        "avoid ",
+        "must not",
+        "ください",
+        "下さい",
+        "请勿",
+        "请不要",
+        "请立即",
+        "请重试",
+        "请检查",
+        "请确认",
+        "請勿",
+        "請不要",
+        "請立即",
+        "不要",
+    ]
+    .iter()
+    .any(|cue| src_lower.contains(cue) || source_text.contains(cue))
+}
+
+fn is_short_ui_polite_notice(source_text: &str, candidate: &str, style: &str) -> bool {
+    let max_chars = if source_has_prohibition_or_request(source_text) {
+        420
+    } else {
+        240
+    };
+    if matches!(style.trim(), "novel" | "auto:novel" | "literal")
+        || is_dialogue_segment(source_text)
+        || source_text.chars().count() > max_chars
+    {
+        return false;
+    }
+    if let Some((_, body)) = split_list_bullet_prefix(source_text) {
+        if split_changelog_scope_prefix(body).is_some()
+            || source_text.contains("(#")
+            || source_text.contains("/pull/")
+            || source_text.contains("/issues/")
+            || source_text.contains("/commit/")
+        {
+            return false;
+        }
+    }
+    candidate.contains("하세요")
+        || candidate.contains("해 보세요")
+        || candidate.contains("해 주세요")
+        || candidate.contains("주시기 바랍니다")
+        || candidate.contains("마시기 바랍니다")
+        || candidate.contains("마세요")
+        || candidate.contains("하십시오")
+        || candidate.contains("읽어보세요")
+        || candidate.contains("시겠습니까")
+        || candidate.contains("습니까?")
+        || candidate.contains("신가요?")
+        || candidate.contains("나요?")
+        || candidate.contains("인가요?")
+}
+
+fn strip_parenthetical_metadata_for_audit(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '(' {
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    '\n' => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                let inner: String = chars[i + 1..j - 1].iter().collect();
+                let inner_has_hangul = inner.chars().any(|c| ('가'..='힣').contains(&c));
+                if !inner_has_hangul
+                    || inner.contains("http://")
+                    || inner.contains("https://")
+                    || inner.contains('#')
+                {
+                    out.push(' ');
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn has_korean_grammar_or_register_defect(
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+) -> bool {
+    has_korean_grammar_or_register_defect_with_style(source_text, candidate, norm_target, "auto")
+}
+
+pub fn has_korean_grammar_or_register_defect_with_style(
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+    style: &str,
+) -> bool {
+    if norm_target != "Korean" {
+        return false;
+    }
+    for bad in [
+        "길습니다",
+        "멀습니다",
+        "알습니다",
+        "만들습니다",
+        "열습니다",
+        "살습니다",
+        "팔습니다",
+        "습닙니다",
+        "합닙니다",
+        "됩닙니다",
+        "입닙니다",
+        "랍닙니다",
+        "삼할 수",
+        "삼할 것",
+        "삼할 때",
+        "삼할 필요",
+        " –는",
+        " —는",
+        " –은",
+        " —은",
+        " –가",
+        " —가",
+        " –이",
+        " —이",
+        " –를",
+        " —를",
+        " –을",
+        " —을",
+    ] {
+        if candidate.contains(bad) {
+            return true;
+        }
+    }
+    if !is_dialogue_segment(source_text) {
+        let src_has_prohibition_or_request = source_has_prohibition_or_request(source_text);
+        let is_bullet = split_list_bullet_prefix(source_text).is_some();
+        let is_ui_polite = style.trim() == "ui_polite"
+            || (!is_bullet && is_short_ui_polite_notice(source_text, candidate, style));
+
+        let src_quote_stats = |txt: &str| -> (usize, usize, usize) {
+            let mut ascii_dq = 0usize;
+            let mut open_dq = 0usize;
+            let mut close_dq = 0usize;
+            let mut in_bt = false;
+            let chars: Vec<char> = txt.chars().collect();
+            for (idx, &ch) in chars.iter().enumerate() {
+                if ch == '`' {
+                    in_bt = !in_bt;
+                    continue;
+                }
+                if in_bt {
+                    continue;
+                }
+                match ch {
+                    '"' => {
+                        let is_inch = idx > 0 && chars[idx - 1].is_ascii_digit();
+                        if !is_inch {
+                            ascii_dq += 1;
+                        }
+                    }
+                    '“' => open_dq += 1,
+                    '”' => close_dq += 1,
+                    _ => {}
+                }
+            }
+            (ascii_dq, open_dq, close_dq)
+        };
+        let (s_aq, s_oq, s_cq) = src_quote_stats(source_text);
+        if s_aq % 2 == 0 && s_oq == s_cq {
+            let clean_c_q = strip_urls_and_marker_ids_for_numbers(candidate);
+            let (c_aq, c_oq, c_cq) = src_quote_stats(&clean_c_q);
+            if c_aq % 2 != 0 || c_oq != c_cq {
+                return true;
+            }
+        }
+
+        let unquoted = strip_parenthetical_metadata_for_audit(
+            &strip_double_and_single_quotes_for_audit(&strip_urls_and_marker_ids_for_numbers(
+                candidate,
+            )),
+        );
+        let mut plain_count = 0usize;
+        let mut formal_count = 0usize;
+        for part in unquoted.split(['.', '!', '?', '\n']) {
+            let clean = part.trim().trim_end_matches([')', '…', ' ', '"', '\'']);
+            let hangul_cnt = clean.chars().filter(|c| ('가'..='힣').contains(c)).count();
+            if hangul_cnt < 5 {
+                continue;
+            }
+            if !is_ui_polite
+                && (is_bullet || !src_has_prohibition_or_request)
+                && (clean.ends_with("마세요")
+                    || clean.ends_with("하세요")
+                    || clean.ends_with("세요")
+                    || clean.ends_with("십시오"))
+            {
+                return true;
+            }
+            let is_b_nida = clean.strip_suffix("니다").is_some_and(|stem| {
+                stem.chars().last().is_some_and(|c| {
+                    let code = c as u32;
+                    (0xAC00..=0xD7A3).contains(&code) && (code - 0xAC00) % 28 == 17
+                })
+            });
+            if is_b_nida
+                || clean.ends_with("습니다")
+                || clean.ends_with("합니다")
+                || clean.ends_with("입니다")
+                || clean.ends_with("됩니다")
+                || clean.ends_with("깁니다")
+                || clean.ends_with("멉니다")
+                || clean.ends_with("해요")
+                || clean.ends_with("어요")
+                || clean.ends_with("아요")
+                || clean.ends_with("예요")
+                || clean.ends_with("군요")
+                || clean.ends_with("세요")
+                || clean.ends_with("십시오")
+                || clean.ends_with("죠")
+                || clean.ends_with("지요")
+            {
+                formal_count += 1;
+            } else if clean.ends_with('다') {
+                plain_count += 1;
+            }
+        }
+        if is_ui_polite {
+            if plain_count >= 1 {
+                return true;
+            }
+        } else {
+            if is_bullet && !src_has_prohibition_or_request && formal_count >= 1 {
+                return true;
+            }
+            if plain_count >= 1 && formal_count >= 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn has_repetition_or_truncation(
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+) -> bool {
+    let src_chars = source_text.trim().chars().count();
+    let cand_chars = candidate.trim().chars().count();
+    if src_chars >= 60 {
+        let min_pct = if matches!(norm_target, "Chinese" | "Traditional Chinese") {
+            10
+        } else {
+            14
+        };
+        if cand_chars * 100 < src_chars * min_pct {
+            return true;
+        }
+    }
+    let cand_no_bt = strip_backtick_and_prefix_for_residue(candidate);
+    let mut seen: Vec<String> = Vec::new();
+    for raw_clause in cand_no_bt.split(['.', '!', '?', '。', '\n']) {
+        let trimmed_q = raw_clause.trim().trim_matches(|c: char| {
+            matches!(c, '"' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』')
+        });
+        let clause = trimmed_q.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clause.chars().count() < 14 {
+            continue;
+        }
+        if seen.contains(&clause) && !source_text.contains(&clause) {
+            return true;
+        }
+        seen.push(clause);
+    }
+    let src_lines_norm: Vec<String> = source_text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut seen_lines: Vec<String> = Vec::new();
+    for raw_line in candidate.lines() {
+        let line = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.chars().count() < 10 {
+            continue;
+        }
+        if seen_lines.contains(&line) {
+            let src_line_dups = src_lines_norm
+                .iter()
+                .filter(|sl| sl.eq_ignore_ascii_case(&line))
+                .count();
+            if src_line_dups < 2 {
+                return true;
+            }
+        }
+        seen_lines.push(line);
+    }
+
+    // Detect consecutive word stutters (`도쿄 도쿄`, `도쿄 도쿄도`, `the the`) outside quotes/markers.
+    let unquoted = strip_double_and_single_quotes_for_audit(&strip_urls_and_marker_ids_for_numbers(candidate));
+    let src_lower = source_text.to_ascii_lowercase();
+    let words: Vec<&str> = unquoted.split_whitespace().collect();
+    for pair in words.windows(2) {
+        if pair[0].contains("[[") || pair[1].contains("[[") {
+            continue;
+        }
+        let a = pair[0].trim_matches(|c: char| !c.is_alphanumeric());
+        let b = pair[1].trim_matches(|c: char| !c.is_alphanumeric());
+        let a_chars = a.chars().count();
+        let b_chars = b.chars().count();
+        if a_chars < 2 || b_chars < 2 {
+            continue;
+        }
+        if a.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let a_lower = a.to_ascii_lowercase();
+        let b_lower = b.to_ascii_lowercase();
+        if a_lower == b_lower {
+            let adj = format!("{a_lower} {b_lower}");
+            if !src_lower.contains(&adj) {
+                return true;
+            }
+        }
+        if a.chars().all(|c| ('가'..='힣').contains(&c))
+            && b.chars().all(|c| ('가'..='힣').contains(&c))
+            && b_chars > a_chars
+            && b_chars <= a_chars + 2
+            && b.starts_with(a)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn strip_backtick_and_prefix_for_residue(text: &str) -> String {
+    let trimmed = text.trim();
+    let body = if let Some((_, b)) = split_list_bullet_prefix(trimmed) {
+        if let Some((_, rest)) = split_changelog_scope_prefix(b) {
+            rest
+        } else {
+            b
+        }
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut in_bt = false;
+    for ch in body.chars() {
+        if ch == '`' {
+            in_bt = !in_bt;
+            continue;
+        }
+        if !in_bt {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn has_untranslated_prose_residue(
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+) -> bool {
+    if norm_target == "English" || has_cjk_or_kana(source_text) {
+        return false;
+    }
+    let clean_src_prose = strip_parenthetical_metadata_for_audit(
+        &strip_urls_and_marker_ids_for_numbers(&strip_backtick_and_prefix_for_residue(source_text)),
+    );
+    let clean_cand = unwrap_inline_markers_for_shortcut(&strip_urls_and_marker_ids_for_numbers(
+        &strip_backtick_and_prefix_for_residue(candidate),
+    ));
+    let track_ascii_dq = clean_cand.chars().filter(|&c| c == '"').count() % 2 == 0;
+    let mut unquoted = String::with_capacity(clean_cand.len());
+    let mut in_ascii_dq = false;
+    let mut dq_depth = 0usize;
+    let mut sq_depth = 0usize;
+    let mut paren_depth = 0usize;
+    for ch in clean_cand.chars() {
+        match ch {
+            '"' if track_ascii_dq => in_ascii_dq = !in_ascii_dq,
+            '“' | '「' => dq_depth += 1,
+            '”' | '」' => dq_depth = dq_depth.saturating_sub(1),
+            '‘' | '『' | '《' => sq_depth += 1,
+            '’' | '』' | '》' => sq_depth = sq_depth.saturating_sub(1),
+            '(' | '（' => paren_depth += 1,
+            ')' | '）' => paren_depth = paren_depth.saturating_sub(1),
+            _ if !in_ascii_dq && dq_depth == 0 && sq_depth == 0 && paren_depth == 0 => {
+                unquoted.push(ch);
+            }
+            _ => {}
+        }
+    }
+    let src_lower = clean_src_prose.to_ascii_lowercase();
+    let mut streak = Vec::new();
+    for raw_tok in unquoted.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphabetic());
+        let has_upper_only = !tok.is_empty() && tok.chars().all(|c| c.is_ascii_uppercase());
+        if tok.len() >= 2 && tok.chars().all(|c| c.is_ascii_alphabetic()) && !has_upper_only {
+            streak.push(tok.to_ascii_lowercase());
+            if streak.len() >= 4 {
+                let phrase = streak.join(" ");
+                if src_lower.contains(&phrase) {
+                    return true;
+                }
+            }
+        } else {
+            streak.clear();
+        }
+    }
+
+    if matches!(
+        norm_target,
+        "Korean" | "Japanese" | "Chinese" | "Traditional Chinese"
+    ) {
+        // Zero target-script prose check: catches short untranslated bullets like `* bundle ViteTask client`.
+        let has_target_script = match norm_target {
+            "Korean" => unquoted.chars().any(|c| ('가'..='힣').contains(&c)),
+            "Japanese" => unquoted.chars().any(|c| {
+                ('\u{3040}'..='\u{30FF}').contains(&c)
+                    || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            }),
+            _ => has_hanzi_chars(&unquoted),
+        };
+        if !has_target_script {
+            let src_lower_words: Vec<String> = clean_src_prose
+                .split_whitespace()
+                .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphabetic()))
+                .filter(|t| {
+                    t.len() >= 2
+                        && t.chars().all(|c| c.is_ascii_alphabetic())
+                        && t.chars().any(|c| c.is_ascii_lowercase())
+                })
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            if src_lower_words.len() >= 2 {
+                let cand_lower = unquoted.to_ascii_lowercase();
+                if src_lower_words
+                    .iter()
+                    .any(|w| w.len() >= 3 && cand_lower.contains(w.as_str()))
+                {
+                    return true;
+                }
+            }
+        }
+
+        let mut lower_streak: Vec<String> = Vec::new();
+        for raw_tok in unquoted.split_whitespace() {
+            if raw_tok.contains("[[")
+                || raw_tok
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || matches!(c, '@' | '/' | '.' | '_' | ':'))
+            {
+                lower_streak.clear();
+                continue;
+            }
+            let trimmed = raw_tok.trim_matches(|c: char| !c.is_alphanumeric());
+            let ascii_end = trimmed
+                .char_indices()
+                .find(|&(_, c)| !c.is_ascii())
+                .map(|(i, _)| i)
+                .unwrap_or(trimmed.len());
+            let tok = trimmed[..ascii_end].trim_matches('-');
+            let ascii_letters = tok.chars().filter(|c| c.is_ascii_lowercase()).count();
+            let valid_lower_prose = ascii_letters >= 3
+                && !tok.contains("--")
+                && tok.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                && tok.split('-').all(|seg| !seg.is_empty());
+            if valid_lower_prose {
+                lower_streak.push(tok.to_string());
+                if lower_streak.len() >= 2 {
+                    let a = &lower_streak[lower_streak.len() - 2];
+                    let b = &lower_streak[lower_streak.len() - 1];
+                    let pair_letters = a.chars().filter(|c| c.is_ascii_lowercase()).count()
+                        + b.chars().filter(|c| c.is_ascii_lowercase()).count();
+                    if pair_letters >= 8 {
+                        let phrase = format!("{a} {b}");
+                        if src_lower.contains(&phrase) {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                lower_streak.clear();
+            }
+        }
+    }
+
+    false
+}
+
+pub fn evaluate_translation_quality(
+    source_text: &str,
+    candidate: &str,
+    norm_target: &str,
+    style: &str,
+) -> OutputQualityReport {
+    OutputQualityReport {
+        script_glitch: has_unexpected_script_glitch(source_text, candidate, norm_target),
+        marker_or_numeric_loss: has_numeric_or_marker_loss(source_text, candidate),
+        korean_grammar_or_register_defect: has_korean_grammar_or_register_defect_with_style(
+            source_text,
+            candidate,
+            norm_target,
+            style,
+        ),
+        repetition_or_truncation: has_repetition_or_truncation(source_text, candidate, norm_target),
+        untranslated_prose_residue: has_untranslated_prose_residue(
+            source_text,
+            candidate,
+            norm_target,
+        ),
+    }
+}
+
+#[allow(dead_code)]
 fn should_prefer_retry_candidate(
     source_text: &str,
     norm_target: &str,
@@ -2811,18 +4751,53 @@ fn should_prefer_retry_candidate(
     cand2: &str,
     cand2_conf: ConfidenceSummary,
 ) -> bool {
-    if !is_sane_retry_candidate(source_text, cand2, norm_target) {
+    let rep1 = evaluate_translation_quality(source_text, first, norm_target, "auto");
+    should_prefer_retry_candidate_with_report(
+        source_text,
+        norm_target,
+        "auto",
+        first,
+        first_conf,
+        rep1,
+        cand2,
+        cand2_conf,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_prefer_retry_candidate_with_report(
+    source_text: &str,
+    norm_target: &str,
+    style: &str,
+    best_text: &str,
+    best_conf: ConfidenceSummary,
+    best_report: OutputQualityReport,
+    cand_text: &str,
+    cand_conf: ConfidenceSummary,
+    is_stochastic_retry: bool,
+) -> bool {
+    if !is_sane_retry_candidate(source_text, cand_text, norm_target) {
         return false;
     }
-    let glitch1 = has_unexpected_script_glitch(source_text, first, norm_target);
-    let glitch2 = has_unexpected_script_glitch(source_text, cand2, norm_target);
-    if glitch1 && !glitch2 {
+    let _ = best_text;
+    let cand_report = evaluate_translation_quality(source_text, cand_text, norm_target, style);
+    let best_defects = best_report.defect_count();
+    let cand_defects = cand_report.defect_count();
+    if cand_defects < best_defects {
         return true;
     }
-    if !glitch1 && glitch2 {
+    if cand_defects > best_defects {
         return false;
     }
-    cand2_conf.quality_score() > first_conf.quality_score() + 0.03
+    if best_defects == 0 {
+        let _ = is_stochastic_retry;
+        let heavily_uncertain =
+            best_conf.min_win4_logprob < -0.98 || best_conf.avg_logprob < -0.19;
+        let threshold = if heavily_uncertain { 0.045 } else { 0.065 };
+        return cand_conf.quality_score() > best_conf.quality_score() + threshold;
+    }
+    cand_conf.quality_score() > best_conf.quality_score() + 0.015
 }
 
 #[derive(Debug, Default)]
@@ -2991,7 +4966,7 @@ fn finalize_translated_unit(
     raw: &str,
     history: &[ContextPair],
 ) -> String {
-    let cleaned = clean_hy_mt2_output(raw);
+    let cleaned = clean_hy_mt2_output_for_source(source_text, raw);
     let cleaned = if select_background_pairs(source_text, history).is_empty() {
         cleaned
     } else {
@@ -3044,6 +5019,7 @@ struct ActiveBatchSlot {
     max_pos: i32,
     reserved_kv: usize,
     pending_token: Option<llama_cpp_2::token::LlamaToken>,
+    pending_utf8: Vec<u8>,
     needs_sample_at_batch_idx: Option<i32>,
     output: String,
     decoder: encoding_rs::Decoder,
@@ -3387,6 +5363,7 @@ fn translate_parallel_batch(
                 max_pos: prompt_len.saturating_add(effective_max_new as i32),
                 reserved_kv: actual_reserved,
                 pending_token: None,
+                pending_utf8: Vec::new(),
                 needs_sample_at_batch_idx: None,
                 output: String::with_capacity(init_cap),
                 decoder: encoding_rs::UTF_8.new_decoder(),
@@ -3459,17 +5436,28 @@ fn translate_parallel_batch(
             if let Some(slot) = slots[s_idx].as_mut()
                 && let Some(batch_idx) = slot.needs_sample_at_batch_idx.take()
             {
-                let token = slot.sampler.sample(&session.ctx, batch_idx);
-                slot.sampler.accept(token);
+                let (token, _) = sample_valid_utf8_token(
+                    &session.ctx,
+                    model,
+                    &mut slot.sampler,
+                    batch_idx,
+                    &slot.pending_utf8,
+                    &mut piece_buf,
+                    &slot.output,
+                    false,
+                    &norm_target,
+                    false,
+                    false,
+                    false,
+                );
                 if vocab.is_eog(token) {
                     finished = true;
                 } else {
                     let lp = token_log_prob(session.ctx.get_logits_ith(batch_idx), token);
                     slot.conf.push(lp);
                     let pre_len = slot.output.len();
-                    piece_buf.clear();
-                    vocab.token_to_piece_into(token, &mut piece_buf, false, None);
                     if !piece_buf.is_empty() {
+                        update_pending_utf8(&mut slot.pending_utf8, &piece_buf);
                         if let Some(cap) = slot.decoder.max_utf8_buffer_length(piece_buf.len()) {
                             slot.output.reserve(cap);
                         }
@@ -3508,10 +5496,14 @@ fn translate_parallel_batch(
                 );
                 apply_glossary_post_enforce(&done.source_text, &mut final_text, &done.seg_glossary);
                 let conf_summary = done.conf.summary();
+                let quality_report =
+                    evaluate_translation_quality(&done.source_text, &final_text, &norm_target, style);
+                let dnt_miss = has_missing_dnt_glossary_term(&final_text, &done.seg_glossary);
                 if looks_like_prompt_echo(&done.source_text, &final_text) {
                     retry_bare.push((done.parent_idx, done.part_idx, done.source_text));
                 } else if conf_summary.is_low_confidence(done.source_text.chars().count())
-                    || has_unexpected_script_glitch(&done.source_text, &final_text, &norm_target)
+                    || quality_report.has_any_defect()
+                    || dnt_miss
                 {
                     retry_low_conf.push((
                         done.parent_idx,
@@ -3557,7 +5549,9 @@ fn translate_parallel_batch(
             max_ctx_size,
             cancel,
             true,
-            false,
+            RetryMode::Primary,
+            &[],
+            None,
         )?;
         part_outputs[parent_idx][part_idx] = Some(retried);
         part_remaining[parent_idx] = part_remaining[parent_idx].saturating_sub(1);
@@ -3575,7 +5569,12 @@ fn translate_parallel_batch(
         if cancel.is_cancelled() {
             return Err("번역을 취소했습니다.".into());
         }
-        let chosen = match translate_single_unit_ext_with_metrics(
+        let mut best_text = first_text;
+        let mut best_conf = first_conf;
+        let mut best_report =
+            evaluate_translation_quality(&part_src, &best_text, &norm_target, style);
+        let mut utf8_suspects: Vec<LlamaToken> = Vec::new();
+        if let Ok((cand2, cand2_conf, _)) = translate_single_unit_ext_with_metrics(
             session,
             model,
             uses_hy_template,
@@ -3589,23 +5588,136 @@ fn translate_parallel_batch(
             max_ctx_size,
             cancel,
             false,
+            RetryMode::Stage1Retry,
+            &[],
+            Some(&mut utf8_suspects),
+        ) && should_prefer_retry_candidate_with_report(
+            &part_src,
+            &norm_target,
+            style,
+            &best_text,
+            best_conf,
+            best_report,
+            &cand2,
+            cand2_conf,
             true,
         ) {
-            Ok((cand2, cand2_conf, _))
-                if should_prefer_retry_candidate(
+            best_report = evaluate_translation_quality(&part_src, &cand2, &norm_target, style);
+            best_text = cand2;
+            best_conf = cand2_conf;
+        }
+        let src_chars = part_src.chars().count();
+        let part_seg_glossary = filter_segment_glossary(&part_src, glossary);
+        let dnt_miss_part = has_missing_dnt_glossary_term(&best_text, &part_seg_glossary);
+        if best_report.has_any_defect()
+            || dnt_miss_part
+            || (src_chars >= 28
+                && best_conf.token_count >= 14
+                && (best_conf.min_win4_logprob < -1.08 || best_conf.avg_logprob < -0.205))
+        {
+            let mut ban_tokens = std::mem::take(&mut utf8_suspects);
+            if best_report.script_glitch {
+                let extra =
+                    collect_script_glitch_ban_tokens(model, &part_src, &best_text, &norm_target);
+                for t in extra {
+                    if !ban_tokens.contains(&t) {
+                        ban_tokens.push(t);
+                    }
+                }
+            }
+            if best_report.untranslated_prose_residue {
+                let extra = collect_untranslated_residue_ban_tokens(
+                    model,
+                    &part_src,
+                    &best_text,
+                    &norm_target,
+                );
+                for t in extra {
+                    if !ban_tokens.contains(&t) {
+                        ban_tokens.push(t);
+                    }
+                }
+            }
+            if best_report.repetition_or_truncation {
+                let extra = collect_repeated_line_ban_tokens(
+                    model,
+                    &part_src,
+                    &best_text,
+                    &norm_target,
+                );
+                for t in extra {
+                    if !ban_tokens.contains(&t) {
+                        ban_tokens.push(t);
+                    }
+                }
+            }
+            if let Ok((cand3, cand3_conf, _)) = translate_single_unit_ext_with_metrics(
+                session,
+                model,
+                uses_hy_template,
+                chat_template,
+                &part_src,
+                target_language,
+                style,
+                page_title,
+                glossary,
+                &[],
+                max_ctx_size,
+                cancel,
+                false,
+                RetryMode::Stage2Clean,
+                &ban_tokens,
+                Some(&mut utf8_suspects),
+            ) && should_prefer_retry_candidate_with_report(
+                &part_src,
+                &norm_target,
+                style,
+                &best_text,
+                best_conf,
+                best_report,
+                &cand3,
+                cand3_conf,
+                true,
+            ) {
+                best_report = evaluate_translation_quality(&part_src, &cand3, &norm_target, style);
+                best_text = cand3;
+                best_conf = cand3_conf;
+            }
+        }
+        if best_report.has_any_defect()
+            || best_conf.min_win4_logprob < -1.15
+            || best_conf.avg_logprob < -0.22
+        {
+            if let Some(sentences) = split_paragraph_sentences_for_refinement(&part_src) {
+                if let Ok((sdr_text, sdr_conf)) = translate_paragraph_sentence_by_sentence_with_metrics(
+                    session,
+                    model,
+                    uses_hy_template,
+                    chat_template,
+                    &sentences,
+                    target_language,
+                    style,
+                    page_title,
+                    glossary,
+                    &[],
+                    max_ctx_size,
+                    cancel,
+                ) && should_prefer_retry_candidate_with_report(
                     &part_src,
                     &norm_target,
-                    &first_text,
-                    first_conf,
-                    &cand2,
-                    cand2_conf,
-                ) =>
-            {
-                cand2
+                    style,
+                    &best_text,
+                    best_conf,
+                    best_report,
+                    &sdr_text,
+                    sdr_conf,
+                    false,
+                ) {
+                    best_text = sdr_text;
+                }
             }
-            _ => first_text,
-        };
-        part_outputs[parent_idx][part_idx] = Some(chosen);
+        }
+        part_outputs[parent_idx][part_idx] = Some(best_text);
         part_remaining[parent_idx] = part_remaining[parent_idx].saturating_sub(1);
         if part_remaining[parent_idx] == 0 {
             let parts_done: Vec<String> = part_outputs[parent_idx]
@@ -3681,6 +5793,26 @@ fn translate_segment_sequential_with_metrics(
     // and exceed optimal 1.8B attention span; translate line-by-line with running history instead.
     if segment_needs_line_split(source_text) {
         let lines: Vec<&str> = source_text.lines().collect();
+        let norm_tgt = normalize_target_language_for_hy_mt2(target_language);
+        let list_has_scope = lines.iter().any(|l| {
+            split_list_bullet_prefix(l)
+                .and_then(|(_, b)| split_changelog_scope_prefix(b))
+                .is_some()
+        });
+        let bullet_total = lines
+            .iter()
+            .filter(|l| split_list_bullet_prefix(l).is_some())
+            .count();
+        let list_polite_help = norm_tgt == "Korean"
+            && !is_dialogue_segment(source_text)
+            && !list_has_scope
+            && (bullet_total >= 2 || (lines.len() >= 2 && source_text.chars().count() <= 480))
+            && lines.iter().any(|l| source_has_prohibition_or_request(l))
+            && !matches!(
+                style.trim(),
+                "literal" | "novel" | "auto:novel" | "auto:casual"
+            );
+        let unit_style = if list_polite_help { "ui_polite" } else { style };
         let mut translated_lines = Vec::with_capacity(lines.len());
         let mut sum_lp = 0.0f32;
         let mut sum_min4 = 0.0f32;
@@ -3703,7 +5835,7 @@ fn translate_segment_sequential_with_metrics(
                 chat_template,
                 line,
                 target_language,
-                style,
+                unit_style,
                 page_title,
                 glossary,
                 line_history,
@@ -3754,6 +5886,68 @@ fn translate_segment_sequential_with_metrics(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn translate_paragraph_sentence_by_sentence_with_metrics(
+    session: &mut HyMt2Session<'_>,
+    model: &LlamaModel,
+    uses_hy_template: bool,
+    chat_template: Option<&LlamaChatTemplate>,
+    sentences: &[String],
+    target_language: &str,
+    style: &str,
+    page_title: Option<&str>,
+    glossary: &[crate::ai::GlossaryRule],
+    base_history: &[ContextPair],
+    max_ctx_size: u32,
+    cancel: &CancellationToken,
+) -> Result<(String, ConfidenceSummary), String> {
+    let norm_target = normalize_target_language_for_hy_mt2(target_language);
+    let mut sent_history = base_history.to_vec();
+    let mut out_parts = Vec::with_capacity(sentences.len());
+    let mut sum_lp = 0.0f32;
+    let mut min_w4 = 0.0f32;
+    let mut total_toks = 0u32;
+
+    for sent in sentences {
+        let (out_sent, sent_conf, _) = translate_single_unit_core_with_metrics(
+            session,
+            model,
+            uses_hy_template,
+            chat_template,
+            sent,
+            target_language,
+            style,
+            page_title,
+            glossary,
+            &sent_history,
+            max_ctx_size,
+            cancel,
+            false,
+        )?;
+        if sent_conf.token_count > 0 {
+            sum_lp += sent_conf.avg_logprob * (sent_conf.token_count as f32);
+            if total_toks == 0 || sent_conf.min_win4_logprob < min_w4 {
+                min_w4 = sent_conf.min_win4_logprob;
+            }
+            total_toks += sent_conf.token_count;
+        }
+        push_history_pair(&mut sent_history, sent, &out_sent);
+        out_parts.push(out_sent);
+    }
+
+    let joined = join_translated_sentences(&out_parts, &norm_target);
+    let agg = ConfidenceSummary {
+        avg_logprob: if total_toks > 0 {
+            sum_lp / (total_toks as f32)
+        } else {
+            0.0
+        },
+        min_win4_logprob: min_w4,
+        token_count: total_toks,
+    };
+    Ok((joined, agg))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn translate_single_unit_with_metrics(
     session: &mut HyMt2Session<'_>,
     model: &LlamaModel,
@@ -3768,6 +5962,40 @@ fn translate_single_unit_with_metrics(
     max_ctx_size: u32,
     cancel: &CancellationToken,
 ) -> Result<(String, ConfidenceSummary, bool), String> {
+    translate_single_unit_core_with_metrics(
+        session,
+        model,
+        uses_hy_template,
+        chat_template,
+        source_text,
+        target_language,
+        style,
+        page_title,
+        glossary,
+        history,
+        max_ctx_size,
+        cancel,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_single_unit_core_with_metrics(
+    session: &mut HyMt2Session<'_>,
+    model: &LlamaModel,
+    uses_hy_template: bool,
+    chat_template: Option<&LlamaChatTemplate>,
+    source_text: &str,
+    target_language: &str,
+    style: &str,
+    page_title: Option<&str>,
+    glossary: &[crate::ai::GlossaryRule],
+    history: &[ContextPair],
+    max_ctx_size: u32,
+    cancel: &CancellationToken,
+    allow_sentence_split: bool,
+) -> Result<(String, ConfidenceSummary, bool), String> {
+    let mut utf8_suspects: Vec<LlamaToken> = Vec::new();
     let (first, first_conf, _) = translate_single_unit_ext_with_metrics(
         session,
         model,
@@ -3782,7 +6010,9 @@ fn translate_single_unit_with_metrics(
         max_ctx_size,
         cancel,
         false,
-        false,
+        RetryMode::Primary,
+        &[],
+        Some(&mut utf8_suspects),
     )?;
     if looks_like_prompt_echo(source_text, &first) {
         let (retried, ret_conf, _) = translate_single_unit_ext_with_metrics(
@@ -3799,15 +6029,19 @@ fn translate_single_unit_with_metrics(
             max_ctx_size,
             cancel,
             true,
-            false,
+            RetryMode::Primary,
+            &[],
+            None,
         )?;
         return Ok((retried, ret_conf, true));
     }
     let norm_target = normalize_target_language_for_hy_mt2(target_language);
-    if first_conf.is_low_confidence(source_text.chars().count())
-        || has_unexpected_script_glitch(source_text, &first, &norm_target)
-    {
-        if let Ok((cand2, cand2_conf, _)) = translate_single_unit_ext_with_metrics(
+    let active_seg_glossary = filter_segment_glossary(source_text, glossary);
+    let mut best_text = first;
+    let mut best_conf = first_conf;
+    let mut had_history_echo = false;
+    if !history.is_empty() && has_history_echo_in_translation(source_text, &best_text, history) {
+        if let Ok((retried, ret_conf, _)) = translate_single_unit_ext_with_metrics(
             session,
             model,
             uses_hy_template,
@@ -3817,24 +6051,175 @@ fn translate_single_unit_with_metrics(
             style,
             page_title,
             glossary,
-            history,
+            &[],
             max_ctx_size,
             cancel,
             false,
-            true,
-        ) && should_prefer_retry_candidate(
+            RetryMode::Primary,
+            &[],
+            Some(&mut utf8_suspects),
+        ) && is_sane_retry_candidate(source_text, &retried, &norm_target)
+            && !has_history_echo_in_translation(source_text, &retried, history)
+        {
+            best_text = retried;
+            best_conf = ret_conf;
+            had_history_echo = true;
+        }
+    }
+    let retry_history: &[ContextPair] = if had_history_echo { &[] } else { history };
+    let mut best_report =
+        evaluate_translation_quality(source_text, &best_text, &norm_target, style);
+    let mut dnt_miss = has_missing_dnt_glossary_term(&best_text, &active_seg_glossary);
+    let src_chars = source_text.chars().count();
+    let needs_retry =
+        best_conf.is_low_confidence(src_chars) || best_report.has_any_defect() || dnt_miss;
+    if !needs_retry {
+        return Ok((best_text, best_conf, had_history_echo));
+    }
+
+    if let Ok((cand2, cand2_conf, _)) = translate_single_unit_ext_with_metrics(
+        session,
+        model,
+        uses_hy_template,
+        chat_template,
+        source_text,
+        target_language,
+        style,
+        page_title,
+        glossary,
+        retry_history,
+        max_ctx_size,
+        cancel,
+        false,
+        RetryMode::Stage1Retry,
+        &[],
+        Some(&mut utf8_suspects),
+    ) && should_prefer_retry_candidate_with_report(
+        source_text,
+        &norm_target,
+        style,
+        &best_text,
+        best_conf,
+        best_report,
+        &cand2,
+        cand2_conf,
+        true,
+    ) {
+        best_report = evaluate_translation_quality(source_text, &cand2, &norm_target, style);
+        best_text = cand2;
+        best_conf = cand2_conf;
+        dnt_miss = has_missing_dnt_glossary_term(&best_text, &active_seg_glossary);
+    }
+
+    if best_report.has_any_defect()
+        || dnt_miss
+        || (src_chars >= 28
+            && best_conf.token_count >= 14
+            && (best_conf.min_win4_logprob < -1.08 || best_conf.avg_logprob < -0.205))
+    {
+        let mut ban_tokens = std::mem::take(&mut utf8_suspects);
+        if best_report.script_glitch {
+            let extra =
+                collect_script_glitch_ban_tokens(model, source_text, &best_text, &norm_target);
+            for t in extra {
+                if !ban_tokens.contains(&t) {
+                    ban_tokens.push(t);
+                }
+            }
+        }
+        if best_report.untranslated_prose_residue {
+            let extra = collect_untranslated_residue_ban_tokens(
+                model,
+                source_text,
+                &best_text,
+                &norm_target,
+            );
+            for t in extra {
+                if !ban_tokens.contains(&t) {
+                    ban_tokens.push(t);
+                }
+            }
+        }
+        if best_report.repetition_or_truncation {
+            let extra =
+                collect_repeated_line_ban_tokens(model, source_text, &best_text, &norm_target);
+            for t in extra {
+                if !ban_tokens.contains(&t) {
+                    ban_tokens.push(t);
+                }
+            }
+        }
+        if let Ok((cand3, cand3_conf, _)) = translate_single_unit_ext_with_metrics(
+            session,
+            model,
+            uses_hy_template,
+            chat_template,
+            source_text,
+            target_language,
+            style,
+            page_title,
+            glossary,
+            &[],
+            max_ctx_size,
+            cancel,
+            false,
+            RetryMode::Stage2Clean,
+            &ban_tokens,
+            Some(&mut utf8_suspects),
+        ) && should_prefer_retry_candidate_with_report(
             source_text,
             &norm_target,
-            &first,
-            first_conf,
-            &cand2,
-            cand2_conf,
+            style,
+            &best_text,
+            best_conf,
+            best_report,
+            &cand3,
+            cand3_conf,
+            true,
         ) {
-            return Ok((cand2, cand2_conf, true));
+            best_report = evaluate_translation_quality(source_text, &cand3, &norm_target, style);
+            best_text = cand3;
+            best_conf = cand3_conf;
         }
-        return Ok((first, first_conf, true));
     }
-    Ok((first, first_conf, false))
+
+    if allow_sentence_split
+        && (best_report.has_any_defect()
+            || best_conf.min_win4_logprob < -1.15
+            || best_conf.avg_logprob < -0.22)
+    {
+        if let Some(sentences) = split_paragraph_sentences_for_refinement(source_text) {
+            if let Ok((sdr_text, sdr_conf)) = translate_paragraph_sentence_by_sentence_with_metrics(
+                session,
+                model,
+                uses_hy_template,
+                chat_template,
+                &sentences,
+                target_language,
+                style,
+                page_title,
+                glossary,
+                retry_history,
+                max_ctx_size,
+                cancel,
+            ) && should_prefer_retry_candidate_with_report(
+                source_text,
+                &norm_target,
+                style,
+                &best_text,
+                best_conf,
+                best_report,
+                &sdr_text,
+                sdr_conf,
+                false,
+            ) {
+                best_text = sdr_text;
+                best_conf = sdr_conf;
+            }
+        }
+    }
+
+    Ok((best_text, best_conf, true))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3852,7 +6237,9 @@ fn translate_single_unit_ext_with_metrics(
     max_ctx_size: u32,
     cancel: &CancellationToken,
     omit_marker_clause: bool,
-    use_retry_sampler: bool,
+    retry_mode: RetryMode,
+    banned_tokens: &[LlamaToken],
+    utf8_suspects_out: Option<&mut Vec<LlamaToken>>,
 ) -> Result<(String, ConfidenceSummary, bool), String> {
     let seg_glossary = filter_segment_glossary(source_text, glossary);
     if let Some(shortcut) = glossary_exact_segment_shortcut(source_text, &seg_glossary)
@@ -3893,7 +6280,11 @@ fn translate_single_unit_ext_with_metrics(
         max_gen,
         source_text.len(),
         cancel,
-        use_retry_sampler,
+        retry_mode,
+        banned_tokens,
+        utf8_suspects_out,
+        source_text,
+        &norm_target,
     )?;
     let mut out = finalize_translated_unit(
         source_text,
@@ -3916,7 +6307,11 @@ fn run_completion_with_metrics(
     max_new_tokens: u32,
     source_byte_len: usize,
     cancel: &CancellationToken,
-    use_retry_sampler: bool,
+    retry_mode: RetryMode,
+    banned_tokens: &[LlamaToken],
+    mut utf8_suspects_out: Option<&mut Vec<LlamaToken>>,
+    source_text: &str,
+    norm_target: &str,
 ) -> Result<(String, ConfidenceSummary), String> {
     if cancel.is_cancelled() {
         return Err("번역을 취소했습니다.".into());
@@ -3975,14 +6370,22 @@ fn run_completion_with_metrics(
             .map_err(|e| format!("프롬프트 디코딩 오류: {e}"))?;
     }
 
-    let mut sampler = if use_retry_sampler {
-        build_retry_sampler(model, style)
-    } else {
-        build_sampler(model, style)
-    };
+    let mut sampler = build_sampler_for_mode(model, style, retry_mode, banned_tokens);
+    let enforce_clean_script = matches!(retry_mode, RetryMode::Stage2Clean);
+    let src_has_cyrillic = source_text
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let src_has_arabic = source_text
+        .chars()
+        .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+    let src_has_thai = source_text
+        .chars()
+        .any(|c| ('\u{0E00}'..='\u{0E7F}').contains(&c));
     let mut rep_guard = RepetitionGuard::new();
     let mut conf_tracker = ConfidenceTracker::new();
     let mut decoder = encoding_rs::UTF_8.new_decoder();
+    let mut pending_utf8: Vec<u8> = Vec::new();
+    let mut pending_utf8_tokens: Vec<LlamaToken> = Vec::new();
     let mut piece_buf = Vec::<u8>::with_capacity(32);
     let mut output = String::with_capacity((source_byte_len * 2).min(8192));
     let mut cur_pos = total_prompt as i32;
@@ -3995,21 +6398,55 @@ fn run_completion_with_metrics(
             return Err("번역을 취소했습니다.".into());
         }
         let logit_idx = batch.n_tokens() - 1;
-        let token = sampler.sample(&session.ctx, logit_idx);
-        sampler.accept(token);
+        let (token, bad_opt) = sample_valid_utf8_token(
+            &session.ctx,
+            model,
+            &mut sampler,
+            logit_idx,
+            &pending_utf8,
+            &mut piece_buf,
+            &output,
+            enforce_clean_script,
+            norm_target,
+            src_has_cyrillic,
+            src_has_arabic,
+            src_has_thai,
+        );
+        if let Some(bad_tok) = bad_opt
+            && let Some(suspects) = utf8_suspects_out.as_deref_mut()
+        {
+            if !suspects.contains(&bad_tok) {
+                suspects.push(bad_tok);
+            }
+            for &ptok in &pending_utf8_tokens {
+                if !suspects.contains(&ptok) {
+                    suspects.push(ptok);
+                }
+            }
+        }
         if vocab.is_eog(token) {
             break;
         }
         let lp = token_log_prob(session.ctx.get_logits_ith(logit_idx), token);
         conf_tracker.push(lp);
         let pre_len = output.len();
-        piece_buf.clear();
-        vocab.token_to_piece_into(token, &mut piece_buf, false, None);
         if !piece_buf.is_empty() {
+            update_pending_utf8(&mut pending_utf8, &piece_buf);
+            if pending_utf8.is_empty() {
+                pending_utf8_tokens.clear();
+            } else {
+                pending_utf8_tokens.push(token);
+            }
             if let Some(cap) = decoder.max_utf8_buffer_length(piece_buf.len()) {
                 output.reserve(cap);
             }
             let _ = decoder.decode_to_string(&piece_buf, &mut output, false);
+            if output[pre_len..].contains('\u{FFFD}')
+                && let Some(suspects) = utf8_suspects_out.as_deref_mut()
+                && !suspects.contains(&token)
+            {
+                suspects.push(token);
+            }
         }
 
         if piece_might_complete_stop_marker(&piece_buf) && has_stop_marker(&output) {
@@ -4083,11 +6520,12 @@ pub fn normalize_target_language_for_hy_mt2(lang: &str) -> String {
         "ko" | "kor" | "korean" | "한국어" => "Korean".into(),
         "en" | "eng" | "english" | "영어" => "English".into(),
         "ja" | "jpn" | "japanese" | "일본어" | "日本語" => "Japanese".into(),
-        "zh" | "zh-cn" | "zh-hans" | "chinese" | "중국어" | "中文" | "中文(简体)"
-        | "중국어(간체)" => "Chinese".into(),
-        "zh-tw" | "zh-hant" | "중국어(번체)" | "번체중국어" | "繁體中文" | "中文(繁體)" => {
-            "Traditional Chinese".into()
-        }
+        "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "chinese" | "simplified chinese"
+        | "chinese (simplified)" | "chinese(simplified)" | "중국어" | "중국어(간체)"
+        | "간체중국어" | "中文" | "简体中文" | "中文(简体)" => "Chinese".into(),
+        "zh-tw" | "zh_tw" | "zh-hant" | "zh-hk" | "traditional chinese"
+        | "chinese (traditional)" | "chinese(traditional)" | "중국어(번체)" | "번체중국어"
+        | "繁體中文" | "中文(繁體)" => "Traditional Chinese".into(),
         "yue" | "cantonese" | "광둥어" | "粵語" => "Cantonese".into(),
         "fr" | "fra" | "french" | "프랑스어" | "français" => "French".into(),
         "de" | "deu" | "german" | "독일어" | "deutsch" => "German".into(),
@@ -4509,6 +6947,18 @@ pub fn select_background_pairs(source_text: &str, history: &[ContextPair]) -> Ve
 }
 
 fn hy_mt2_style_tag(style: &str, source_text: &str, is_dialogue: bool) -> Option<&'static str> {
+    if style.trim() == "ui_polite" {
+        return Some("polite UI/documentation instruction in consistent respectful style");
+    }
+    if !is_dialogue
+        && split_list_bullet_prefix(source_text).is_some()
+        && !matches!(
+            style.trim(),
+            "novel" | "auto:novel" | "auto:casual" | "literal"
+        )
+    {
+        return Some("concise technical changelog note in plain declarative style");
+    }
     match style.trim() {
         "literal" => {
             Some("faithful literal translation preserving original meaning and sentence structure")
@@ -4682,7 +7132,7 @@ pub fn format_instruct_prompt_pair_with_topic(
 
     let clean_topic = page_title.and_then(sanitize_page_title_context).filter(|t| {
         !is_dialogue
-            && source_text.chars().count() >= 24
+            && source_text.chars().count() >= 8
             && !source_text
                 .to_ascii_lowercase()
                 .contains(&t.to_ascii_lowercase())
@@ -4793,7 +7243,7 @@ pub fn format_single_prompt_ext_with_topic(
 
     let clean_topic = page_title.and_then(sanitize_page_title_context).filter(|t| {
         !is_dialogue
-            && source_text.chars().count() >= 24
+            && source_text.chars().count() >= 8
             && !source_text
                 .to_ascii_lowercase()
                 .contains(&t.to_ascii_lowercase())
@@ -4990,7 +7440,65 @@ pub fn non_translatable_shortcut(source_text: &str) -> Option<String> {
             return Some(source_text.to_string());
         }
     }
+    if is_pure_cli_synopsis_syntax(check) {
+        return Some(source_text.to_string());
+    }
     None
+}
+
+fn is_pure_cli_synopsis_syntax(check: &str) -> bool {
+    if check.len() < 40 || !check.chars().all(|c| c.is_ascii() || c == '…') {
+        return false;
+    }
+    if check.contains(", ")
+        || check.contains("? ")
+        || check.contains("! ")
+        || check.replace("...", "").contains(". ")
+    {
+        return false;
+    }
+    if check.matches('[').count() < 4 || check.matches(']').count() < 4 {
+        return false;
+    }
+    let mut flag_count = 0usize;
+    for tok in check.split_whitespace() {
+        let t = tok.trim_start_matches(['[', '(']);
+        if let Some(after_dash) = t.strip_prefix("--") {
+            if after_dash.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                flag_count += 1;
+            }
+        } else if let Some(after_single) = t.strip_prefix('-') {
+            if !after_single.starts_with('-')
+                && after_single
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                flag_count += 1;
+            }
+        }
+    }
+    if flag_count < 4 {
+        return false;
+    }
+    let mut placeholder_count = 0usize;
+    let mut rest = check;
+    while let Some(open_idx) = rest.find('<') {
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find('>') else {
+            break;
+        };
+        let inner = &after_open[..close_idx];
+        if (2..=24).contains(&inner.len())
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+        {
+            placeholder_count += 1;
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+    placeholder_count >= 3
 }
 
 pub fn already_in_target_language_shortcut(
@@ -5157,6 +7665,401 @@ fn unwrap_soft_wrapped_prose(text: &str) -> String {
     out
 }
 
+fn unwrap_markdown_links_for_translation(text: &str) -> String {
+    if !text.contains('[') || (!text.contains("](http://") && !text.contains("](https://")) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        if rest[open..].starts_with("[[") {
+            out.push_str(&rest[..open + 2]);
+            rest = &rest[open + 2..];
+            continue;
+        }
+        let after_open = &rest[open + 1..];
+        let mut depth = 1usize;
+        let mut mid_close: Option<usize> = None;
+        for (idx, ch) in after_open.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        mid_close = Some(idx);
+                        break;
+                    }
+                }
+                '\n' => break,
+                _ => {}
+            }
+        }
+        if let Some(close_idx) = mid_close {
+            let tail = &after_open[close_idx + 1..];
+            if (tail.starts_with("(http://") || tail.starts_with("(https://"))
+                && let Some(url_close) = tail.find(')')
+            {
+                let label = after_open[..close_idx].trim();
+                let url = &tail[1..url_close];
+                if !label.is_empty() && !url.contains(char::is_whitespace) {
+                    let already_parenthesized = rest[..open].trim_end().ends_with('(')
+                        && tail[url_close + 1..].trim_start().starts_with(')');
+                    out.push_str(&rest[..open]);
+                    out.push_str(label);
+                    if already_parenthesized {
+                        out.push_str(": ");
+                        out.push_str(url);
+                    } else {
+                        out.push_str(" (");
+                        out.push_str(url);
+                        out.push(')');
+                    }
+                    rest = &tail[url_close + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push_str(&rest[..open + 1]);
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_tight_dashes_for_translation(text: &str) -> String {
+    if !text.contains('—') {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut i = 0usize;
+    let mut in_backticks = false;
+    let mut marker_depth = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            in_backticks = !in_backticks;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_backticks {
+            if ch == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
+                marker_depth += 1;
+                out.push_str("[[");
+                i += 2;
+                continue;
+            }
+            if ch == ']' && marker_depth > 0 && i + 1 < chars.len() && chars[i + 1] == ']' {
+                marker_depth -= 1;
+                out.push_str("]]");
+                i += 2;
+                continue;
+            }
+        }
+        if !in_backticks && marker_depth == 0 && ch == '—' {
+            let prev_is_em = i > 0 && chars[i - 1] == '—';
+            let next_is_em = i + 1 < chars.len() && chars[i + 1] == '—';
+            if !prev_is_em && !next_is_em {
+                let prev_needs_space = out
+                    .chars()
+                    .last()
+                    .is_some_and(|p| !p.is_whitespace() && p != '\n');
+                if prev_needs_space {
+                    out.push(' ');
+                }
+                out.push('—');
+                if let Some(&nxt) = chars.get(i + 1) {
+                    if !nxt.is_whitespace() && nxt != '\n' {
+                        out.push(' ');
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_japanese_modern_kana_titles(text: &str) -> String {
+    if !text.contains('『') || !has_cjk_or_kana(text) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_title) = rest.find('『') {
+        out.push_str(&rest[..open_title]);
+        let after_title = &rest[open_title + '『'.len_utf8()..];
+        if let Some(close_title) = after_title.find('』') {
+            let old_title = &after_title[..close_title];
+            let old_chars = old_title.chars().count();
+            let old_has_kana = old_title
+                .chars()
+                .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
+            let after_close_title = &after_title[close_title + '』'.len_utf8()..];
+            if old_chars >= 1
+                && old_chars <= 24
+                && !old_title.contains('\n')
+                && old_has_kana
+                && (after_close_title.starts_with('（') || after_close_title.starts_with('('))
+            {
+                let open_p = after_close_title.chars().next().unwrap();
+                let close_p = if open_p == '（' { '）' } else { ')' };
+                let after_open_p = &after_close_title[open_p.len_utf8()..];
+                if let Some(close_p_idx) = after_open_p.find(close_p) {
+                    let inner = &after_open_p[..close_p_idx];
+                    if !inner.contains('\n') {
+                        let inner_trim = inner.trim();
+                        let modern_body = [
+                            "新仮名:",
+                            "新仮名：",
+                            "現代仮名遣い:",
+                            "現代仮名遣い：",
+                        ]
+                        .iter()
+                        .find_map(|pfx| inner_trim.strip_prefix(pfx));
+                        if let Some(body) = modern_body {
+                            let (modern_raw, trailing) =
+                                if let Some((m, r)) = body.split_once('、') {
+                                    (m, Some(r))
+                                } else if let Some((m, r)) = body.split_once(',') {
+                                    (m, Some(r))
+                                } else {
+                                    (body, None)
+                                };
+                            let modern = modern_raw.trim();
+                            let m_chars = modern.chars().count();
+                            if m_chars >= 1
+                                && m_chars <= 24
+                                && !modern.contains(['（', '）', '(', ')', '『', '』'])
+                            {
+                                out.push('『');
+                                out.push_str(modern);
+                                out.push('』');
+                                if let Some(rem) = trailing {
+                                    let rem_t = rem.trim();
+                                    if !rem_t.is_empty() {
+                                        out.push(open_p);
+                                        out.push_str(rem_t);
+                                        out.push(close_p);
+                                    }
+                                }
+                                rest = &after_open_p[close_p_idx + close_p.len_utf8()..];
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push('『');
+        rest = after_title;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_japanese_hiragana_reading_glosses(text: &str) -> String {
+    if (!text.contains('（') && !text.contains('(')) || !has_cjk_or_kana(text) {
+        return text.to_string();
+    }
+    let is_kanji_or_title_close = |c: char| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || matches!(c, '』' | '」' | '》')
+    };
+    let is_pure_hiragana_reading = |seg: &str| {
+        let trimmed = seg.trim();
+        let no_sp: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let count = no_sp.chars().count();
+        let hira_cnt = no_sp
+            .chars()
+            .filter(|c| ('\u{3040}'..='\u{309F}').contains(c))
+            .count();
+        count >= 2
+            && count <= 24
+            && hira_cnt >= 2
+            && no_sp
+                .chars()
+                .all(|c| ('\u{3040}'..='\u{309F}').contains(&c) || matches!(c, 'ー' | '・' | '〜' | '～'))
+    };
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_open = rest
+            .char_indices()
+            .find(|&(_, c)| c == '（' || c == '(')
+            .map(|(i, c)| (i, c));
+        let Some((open_idx, open_ch)) = next_open else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..open_idx]);
+        let close_ch = if open_ch == '（' { '）' } else { ')' };
+        let after_open = &rest[open_idx + open_ch.len_utf8()..];
+        let prev_is_headword = out.chars().last().is_some_and(is_kanji_or_title_close);
+        if prev_is_headword
+            && let Some(close_idx) = after_open.find(close_ch)
+            && !after_open[..close_idx].contains('\n')
+        {
+            let inner = &after_open[..close_idx];
+            if inner.contains('、') || is_pure_hiragana_reading(inner) {
+                let parts: Vec<&str> = inner.split('、').collect();
+                let mut kept = Vec::new();
+                let mut removed_any = false;
+                for p in parts {
+                    if is_pure_hiragana_reading(p) {
+                        removed_any = true;
+                    } else if !p.trim().is_empty() {
+                        kept.push(p.trim());
+                    }
+                }
+                if removed_any {
+                    if !kept.is_empty() {
+                        out.push(open_ch);
+                        out.push_str(&kept.join("、"));
+                        out.push(close_ch);
+                    }
+                    rest = &after_open[close_idx + close_ch.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+        out.push(open_ch);
+        rest = after_open;
+    }
+    out
+}
+
+fn strip_wiki_pronunciation_parens(text: &str) -> String {
+    if !text.contains("(,") && !text.contains("( ") && !text.contains('(') {
+        return text.to_string();
+    }
+    const IPA_CHARS: &[char] = &[
+        'ʁ', 'ɛ', 'ʃ', 'ʒ', 'ɑ', 'ɔ', 'ø', 'œ', 'ɥ', 'ɲ', 'ŋ', 'ɪ', 'ʊ', 'ʌ', 'ə', 'θ', 'ð', 'ː',
+        'ˈ', 'ˌ', 'ɡ', 'ʔ', 'ɾ', 'ç', 'ʝ', 'β', 'ɣ', 'χ', 'ħ', 'ʕ',
+    ];
+    let is_respelling_head = |raw_head: &str| -> bool {
+        let starts_with_gap = raw_head.starts_with(',') || raw_head.starts_with(' ');
+        let trimmed = raw_head.trim_start_matches([',', ' ']).trim();
+        if trimmed.is_empty() || trimmed.len() > 42 || trimmed.contains(' ') {
+            return false;
+        }
+        let has_ipa = trimmed.chars().any(|c| IPA_CHARS.contains(&c));
+        if has_ipa {
+            return true;
+        }
+        if starts_with_gap && trimmed.contains('-') {
+            let has_upper_syllable = trimmed.split('-').any(|seg| {
+                seg.len() >= 2 && seg.chars().all(|c| c.is_ascii_uppercase())
+            });
+            let has_lower_syllable = trimmed.split('-').any(|seg| {
+                seg.len() >= 2 && seg.chars().any(|c| c.is_ascii_lowercase())
+            });
+            return has_upper_syllable && has_lower_syllable;
+        }
+        false
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('(') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find(')')
+            && !after[..close].contains('\n')
+            && !after[..close].contains('(')
+        {
+            let inner = &after[..close];
+            if let Some((head, tail_inner)) = inner.split_once(';') {
+                if is_respelling_head(head) {
+                    let clean_tail = tail_inner.trim();
+                    if !clean_tail.is_empty() {
+                        out.push('(');
+                        out.push_str(clean_tail);
+                        out.push(')');
+                    }
+                    rest = &after[close + 1..];
+                    continue;
+                }
+            } else if is_respelling_head(inner) {
+                if out.ends_with(' ') {
+                    let tail_after = &after[close + 1..];
+                    if tail_after.starts_with([' ', ',', '.', ';', ':', '!', '?']) {
+                        out.pop();
+                    }
+                }
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        out.push('(');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_all_caps_legal_prose(text: &str) -> String {
+    if text.contains("[[") || text.contains('`') || text.contains("http") {
+        return text.to_string();
+    }
+    let mut alpha_cnt = 0usize;
+    let mut upper_cnt = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            alpha_cnt += 1;
+            if ch.is_ascii_uppercase() {
+                upper_cnt += 1;
+            }
+        }
+    }
+    if alpha_cnt < 80 || upper_cnt * 10 < alpha_cnt * 9 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cap_next = true;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        if ch.is_ascii_alphabetic() {
+            let start = i;
+            while i < text.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let no_vowel_acronym = (2..=4).contains(&word.len())
+                && !word
+                    .bytes()
+                    .any(|b| matches!(b, b'A' | b'E' | b'I' | b'O' | b'U' | b'Y'));
+            if no_vowel_acronym {
+                out.push_str(word);
+                cap_next = false;
+            } else {
+                for (k, wch) in word.chars().enumerate() {
+                    if k == 0 && cap_next {
+                        out.push(wch.to_ascii_uppercase());
+                    } else {
+                        out.push(wch.to_ascii_lowercase());
+                    }
+                }
+                cap_next = false;
+            }
+        } else {
+            out.push(ch);
+            if matches!(ch, '.' | '!' | '?' | '\n') {
+                cap_next = true;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 pub fn preprocess_source_text(source_text: &str, target_language: &str, _style: &str) -> String {
     let norm_target = normalize_target_language_for_hy_mt2(target_language);
     let mut s = source_text
@@ -5171,12 +8074,22 @@ pub fn preprocess_source_text(source_text: &str, target_language: &str, _style: 
     if let Some((_, body)) = split_list_bullet_prefix(&s)
         && !s.contains('\n')
     {
-        s = body.to_string();
+        if let Some((_, rest)) = split_changelog_scope_prefix(body) {
+            s = rest.to_string();
+        } else {
+            s = body.to_string();
+        }
     }
     s = strip_ipa_pronunciation_brackets(&s);
+    s = strip_wiki_pronunciation_parens(&s);
+    s = unwrap_markdown_links_for_translation(&s);
     s = unwrap_soft_wrapped_prose(&s);
+    s = normalize_tight_dashes_for_translation(&s);
+    s = normalize_all_caps_legal_prose(&s);
 
     if norm_target != "Japanese" {
+        s = normalize_japanese_modern_kana_titles(&s);
+        s = strip_japanese_hiragana_reading_glosses(&s);
         // Generic Japanese homograph & particle disambiguation for compact 1.8B models.
         s = s
             .replace("人気が少ない", "人の気配が少ない")
@@ -5188,6 +8101,10 @@ pub fn preprocess_source_text(source_text: &str, target_language: &str, _style: 
 }
 
 pub fn clean_hy_mt2_output(raw: &str) -> String {
+    clean_hy_mt2_output_for_source("", raw)
+}
+
+pub fn clean_hy_mt2_output_for_source(source_text: &str, raw: &str) -> String {
     let mut s = raw
         .replace("<｜hy_place▁holder▁no▁2｜>", "")
         .replace("<｜hy_EOT｜>", "")
@@ -5206,6 +8123,7 @@ pub fn clean_hy_mt2_output(raw: &str) -> String {
         "[출처 텍스트]",
         "[Source Text]",
         "[원문 텍스트]",
+        "[원본 텍스트]",
         "[原文]",
         "[번역 결과]",
         "[번역문]",
@@ -5221,18 +8139,49 @@ pub fn clean_hy_mt2_output(raw: &str) -> String {
     }
 
     // Remove prompt-template headers, glossary echoes, or background pair echoes across languages.
+    let src_has_arrow = source_text.contains("->") || source_text.contains('→');
     let mut kept_lines = Vec::new();
     let mut last_arrow_rhs: Option<String> = None;
     for line in s.lines() {
         let mut l = line.trim();
         let lower = l.to_ascii_lowercase();
-        if lower.starts_with("style:")
+        let is_dynamic_meta_header = l.starts_with('[')
+            && l.ends_with(']')
+            && !source_text.contains(l)
+            && [
+                "에 대한 설명]",
+                "에 대한 번역]",
+                "에 관한 설명]",
+                "의 설명]",
+                "의 번역]",
+                "번역 결과]",
+            ]
+            .iter()
+            .any(|suf| l.ends_with(suf));
+        if is_dynamic_meta_header
+            || lower.starts_with("style:")
             || lower.starts_with("note:")
             || lower.starts_with("topic:")
             || l.starts_with("主题：")
             || l.starts_with("主题:")
+            || l.starts_with("主题为")
+            || l.starts_with("主題為")
+            || l.starts_with("主題：")
+            || l.starts_with("主題:")
+            || l.starts_with("トピック：")
+            || l.starts_with("トピック:")
+            || l.starts_with("背景信息：")
+            || l.starts_with("背景信息:")
+            || l.starts_with("背景資訊：")
+            || l.starts_with("背景資訊:")
+            || l.starts_with("背景情報：")
+            || l.starts_with("背景情報:")
             || l.starts_with("주제:")
             || l.starts_with("주제：")
+            || l == "[원본 텍스트]"
+            || l == "[원문 텍스트]"
+            || lower == "[source text]"
+            || l.starts_with("원본 텍스트:")
             || lower.starts_with("translate the following segment")
             || lower.starts_with("output only")
             || lower.starts_with("reference the following translations")
@@ -5255,23 +8204,47 @@ pub fn clean_hy_mt2_output(raw: &str) -> String {
             "[Source Text]",
             "[출처 텍스트]",
             "[원문 텍스트]",
+            "[원본 텍스트]",
             "[원문]",
             "[原文]",
             "[Background Information]",
             "[배경 정보]",
+            "배경 정보:",
+            "배경 정보：",
             "[背景信息]",
+            "背景信息：",
+            "背景信息:",
+            "[背景情報]",
+            "[背景資訊]",
+            "背景資訊：",
+            "背景資訊:",
+            "[参考情報]",
+            "[參考資訊]",
             "[背景 정보]",
             "[배경信息]",
             "[Translation]",
             "[번역 결과]",
             "[번역문]",
             "[译文]",
+            "[譯文]",
+            "[訳文]",
+            "[翻訳]",
             "译文：",
             "译文:",
+            "譯文：",
+            "譯文:",
+            "翻譯結果：",
+            "翻譯結果:",
+            "翻訳結果：",
+            "翻訳結果:",
+            "翻訳：",
+            "翻訳:",
             "翻译结果：",
             "翻译结果:",
             "日本語訳：",
             "日本語訳:",
+            "日本語翻訳：",
+            "日本語翻訳:",
             "Translate into Korean:",
             "Korean translation:",
             "English translation:",
@@ -5286,8 +8259,9 @@ pub fn clean_hy_mt2_output(raw: &str) -> String {
         if l.is_empty() {
             continue;
         }
-        // Drop echoed history mapping lines ("A -> B" or "A → B") when the model dumps [Background Information].
-        if l.contains(" -> ") || l.contains(" → ") {
+        // Drop echoed history mapping lines ("A -> B" or "A → B") when the model dumps [Background Information]
+        // and the source text itself does not use arrow notation.
+        if !src_has_arrow && (l.contains(" -> ") || l.contains(" → ")) {
             if let Some((_, rhs)) = l.rsplit_once(" -> ").or_else(|| l.rsplit_once(" → ")) {
                 let rhs_clean = rhs.trim();
                 if !rhs_clean.is_empty() && !rhs_clean.contains("[배경 정보]") {
@@ -5318,7 +8292,7 @@ pub fn strip_echoed_history_translations(raw: &str, history: &[ContextPair]) -> 
         .take(6)
         .filter_map(|p| p.translation.as_deref())
         .map(|t| t.trim().to_string())
-        .filter(|t| t.chars().count() >= 14)
+        .filter(|t| !t.is_empty())
         .collect();
     if recent_tgts.is_empty() {
         return s;
@@ -5332,9 +8306,17 @@ pub fn strip_echoed_history_translations(raw: &str, history: &[ContextPair]) -> 
                 return false;
             }
             let l_chars = line.chars().count();
+            if l_chars >= 10
+                && recent_tgts
+                    .iter()
+                    .any(|prev| prev == line || prev.lines().any(|pl| pl.trim() == *line))
+            {
+                return false;
+            }
             if l_chars >= 18
                 && recent_tgts.iter().any(|prev| {
-                    prev == line || prev.contains(line) || line.starts_with(prev.as_str())
+                    prev.chars().count() >= 14
+                        && (prev == line || prev.contains(line) || line.starts_with(prev.as_str()))
                 })
             {
                 return false;
@@ -5349,6 +8331,9 @@ pub fn strip_echoed_history_translations(raw: &str, history: &[ContextPair]) -> 
     for _ in 0..3 {
         let mut stripped = false;
         for prev in &recent_tgts {
+            if prev.chars().count() < 14 {
+                continue;
+            }
             if s.starts_with(prev.as_str()) && s.len() > prev.len() + 6 {
                 s = s[prev.len()..].trim().to_string();
                 stripped = true;
@@ -5374,6 +8359,118 @@ pub fn strip_echoed_history_translations(raw: &str, history: &[ContextPair]) -> 
     s
 }
 
+fn normalize_echo_cmp(text: &str) -> String {
+    text.trim()
+        .trim_matches(|c: char| {
+            matches!(c, '"' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』')
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_clauses_for_echo_check(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let is_delim = if ch == '.' {
+            let prev_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+            let next_digit = idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_digit();
+            !(prev_digit && next_digit)
+        } else {
+            matches!(ch, '!' | '?' | '。' | '…' | '\n')
+        };
+        if is_delim {
+            let part = normalize_echo_cmp(&text[start..idx]);
+            if !part.is_empty() {
+                out.push(part);
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start < text.len() {
+        let tail = normalize_echo_cmp(&text[start..]);
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
+pub fn has_history_echo_in_translation(
+    source_text: &str,
+    candidate: &str,
+    history: &[ContextPair],
+) -> bool {
+    if history.is_empty() || candidate.trim().is_empty() {
+        return false;
+    }
+    let src_t = source_text.trim();
+    let src_prefix: String = src_t.chars().take(16).collect();
+    let recent_tgts: Vec<&str> = history
+        .iter()
+        .rev()
+        .take(6)
+        .filter(|pair| {
+            let prev_src = pair.source.trim();
+            if prev_src.is_empty() || prev_src == src_t {
+                return false;
+            }
+            if src_prefix.chars().count() >= 16 && prev_src.starts_with(&src_prefix) {
+                return false;
+            }
+            if prev_src.chars().count() >= 8 && src_t.contains(prev_src) {
+                return false;
+            }
+            if src_t.chars().count() >= 8 && prev_src.contains(src_t) {
+                return false;
+            }
+            true
+        })
+        .filter_map(|pair| pair.translation.as_deref())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if recent_tgts.is_empty() {
+        return false;
+    }
+    let src_norm = normalize_echo_cmp(source_text);
+    let cand_norm = normalize_echo_cmp(candidate);
+    let cand_lines: Vec<String> = candidate
+        .lines()
+        .map(normalize_echo_cmp)
+        .filter(|l| !l.is_empty())
+        .collect();
+    for prev_tgt in recent_tgts {
+        let prev_lines: Vec<String> = prev_tgt
+            .lines()
+            .map(normalize_echo_cmp)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let prev_full = normalize_echo_cmp(prev_tgt);
+        for cl in &cand_lines {
+            let cl_chars = cl.chars().count();
+            if cl_chars >= 7
+                && (cand_lines.len() >= 2 || cl_chars >= 12)
+                && !src_norm.contains(cl.as_str())
+                && (prev_full == *cl || prev_lines.iter().any(|pl| pl == cl))
+            {
+                return true;
+            }
+        }
+        for clause in split_clauses_for_echo_check(prev_tgt) {
+            if clause.chars().count() >= 14
+                && cand_norm.contains(clause.as_str())
+                && !src_norm.contains(clause.as_str())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_korean_final_consonant(c: char) -> bool {
     let code = c as u32;
     if !(0xAC00..=0xD7A3).contains(&code) {
@@ -5388,6 +8485,37 @@ fn has_korean_ss_batchim(c: char) -> bool {
         return false;
     }
     (code - 0xAC00) % 28 == 20
+}
+
+fn is_korean_ida_verb_stem_before_gido(stem_with_i: &str) -> bool {
+    let trimmed = stem_with_i.trim_end();
+    if !trimmed.ends_with('이') {
+        return false;
+    }
+    const LONG_IDA_VERBS: &[&str] = &[
+        "움직이", "기울이", "망설이", "속삭이", "반짝이", "출렁이", "깜빡이", "들먹이",
+        "설레이", "덧붙이",
+    ];
+    if LONG_IDA_VERBS.iter().any(|stem| trimmed.ends_with(stem)) {
+        return true;
+    }
+    const SHORT_IDA_VERBS: &[&str] = &[
+        "보이", "쓰이", "모이", "줄이", "늘이", "높이", "죽이", "먹이", "속이", "녹이",
+        "끓이", "붙이", "숙이", "섞이", "묶이", "꺾이", "쌓이", "놓이", "짜이", "트이",
+        "끼이", "치이", "고이", "조이", "죄이", "데이", "베이", "패이", "메이", "매이",
+    ];
+    SHORT_IDA_VERBS.iter().any(|stem| {
+        if let Some(before) = trimmed.strip_suffix(stem) {
+            before.is_empty()
+                || before
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !('\u{AC00}'..='\u{D7A3}').contains(&c))
+                || (*stem == "보이" && before.ends_with(['돋', '선', '내', '엿']))
+        } else {
+            false
+        }
+    })
 }
 
 fn is_korean_hada_adjective_stem(prefix: &str) -> bool {
@@ -5409,11 +8537,17 @@ fn is_korean_hada_adjective_stem(prefix: &str) -> bool {
         "용감", "과감", "담대", "능숙", "미숙", "노련", "미안", "죄송", "안타", "다정", "친밀",
         "긴박", "위급", "급박", "간절", "절실", "선명", "희미", "은은", "잔잔", "고요", "적막",
         "막막", "갑갑", "답답", "섭섭", "서운", "무해", "유해", "순진", "완고", "명쾌", "상쾌",
-        "불길", "심심", "따뜻", "서늘", "시원", "한산", "번잡", "생소",
+        "불길", "심심", "따뜻", "서늘", "시원", "한산", "번잡", "생소", "불균형",
     ];
     let trimmed = prefix.trim_end();
     if trimmed.is_empty() {
         return false;
+    }
+    if let Some(stem_with_i) = trimmed.strip_suffix("기도")
+        && stem_with_i.ends_with('이')
+        && !is_korean_ida_verb_stem_before_gido(stem_with_i)
+    {
+        return true;
     }
     if HADA_ADJ_MULTI_STEMS
         .iter()
@@ -5435,18 +8569,34 @@ fn is_korean_hada_adjective_stem(prefix: &str) -> bool {
     })
 }
 
+fn skip_trailing_inline_citations(after: &str) -> &str {
+    let mut rest = after;
+    while rest.starts_with('[') && !rest.starts_with("[[") {
+        let Some(close_rel) = rest[1..].find(']') else {
+            break;
+        };
+        let inner = &rest[1..1 + close_rel];
+        if inner.is_empty() || inner.len() > 40 || inner.contains(['\n', '[']) {
+            break;
+        }
+        rest = &rest[1 + close_rel + 1..];
+    }
+    rest
+}
+
 fn replace_korean_copula_imnida(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find("입니다") {
         let prefix = &rest[..pos];
         let after = &rest[pos + "입니다".len()..];
-        let is_sentence_boundary = after.is_empty()
-            || after.starts_with([
+        let after_citations = skip_trailing_inline_citations(after);
+        let is_sentence_boundary = after_citations.is_empty()
+            || after_citations.starts_with([
                 '.', '!', '?', '…', ';', ':', ',', ')', '(', '”', '’', '"', '\'', ' ', '\n',
             ]);
         let trimmed_prefix = prefix.trim_end_matches([
-            '’', '”', '"', '\'', ')', '』', '」', '》', '】', '〉', '»',
+            '’', '”', '"', '\'', ')', '』', '」', '》', '】', '〉', '»', '`', '*', '_', '~',
         ]);
         let mut prev_char = trimmed_prefix.chars().last();
         if prev_char == Some(']')
@@ -5454,7 +8604,9 @@ fn replace_korean_copula_imnida(text: &str) -> String {
         {
             let inner = trimmed_prefix[inner_start + 1..].trim_end_matches(']');
             prev_char = inner
-                .trim_end_matches(['’', '”', '"', '\'', ')', '』', '」', '》', '】', '〉', '»'])
+                .trim_end_matches([
+                    '’', '”', '"', '\'', ')', '』', '」', '》', '】', '〉', '»', '`', '*', '_', '~',
+                ])
                 .chars()
                 .last();
         }
@@ -5463,8 +8615,22 @@ fn replace_korean_copula_imnida(text: &str) -> String {
             if let Some(ch) = prev_char
                 && (0xAC00..=0xD7A3).contains(&(ch as u32))
             {
+                let stem_before = trimmed_prefix.strip_suffix(ch).unwrap_or("");
+                let is_passive_ida_verb = (ch == '쓰'
+                    && stem_before
+                        .chars()
+                        .next_back()
+                        .is_none_or(|p| !('\u{AC00}'..='\u{D7A3}').contains(&p)))
+                    || (matches!(ch, '보' | '모' | '트' | '짜' | '끼')
+                        && (stem_before
+                            .chars()
+                            .next_back()
+                            .is_none_or(|p| !('\u{AC00}'..='\u{D7A3}').contains(&p))
+                            || (ch == '보' && stem_before.ends_with(['돋', '선', '내', '엿']))));
                 if ch == '아' && trimmed_prefix.ends_with("아") {
                     result.push_str("입니다");
+                } else if is_passive_ida_verb {
+                    result.push_str("인다");
                 } else if has_korean_final_consonant(ch) {
                     result.push_str("이다");
                 } else {
@@ -5494,8 +8660,9 @@ fn replace_korean_copula_imnida(text: &str) -> String {
 
 pub fn normalize_korean_narration_endings(out: &mut String) {
     let is_boundary = |after: &str| {
-        after.is_empty()
-            || after.starts_with([
+        let tail = skip_trailing_inline_citations(after);
+        tail.is_empty()
+            || tail.starts_with([
                 '.', '!', '?', '…', ';', ':', ',', ')', '(', '”', '’', '"', '\'', ' ', '\n',
             ])
     };
@@ -5513,6 +8680,7 @@ pub fn normalize_korean_narration_endings(out: &mut String) {
         ("뿐이죠", "뿐이다"),
         ("거죠", "거다"),
         ("거예요", "거다"),
+        ("싶습니다", "싶다"),
         ("아닙니다", "아니다"),
         ("힘듭니다", "힘들다"),
         ("올바릅니다", "올바르다"),
@@ -5554,19 +8722,85 @@ pub fn normalize_korean_narration_endings(out: &mut String) {
         ("이렇습니다", "이렇다"),
         ("저렇습니다", "저렇다"),
         ("어떻습니다", "어떻다"),
+        ("스럽습니다", "스럽다"),
+        ("어렵습니다", "어렵다"),
+        ("쉽습니다", "쉽다"),
+        ("새롭습니다", "새롭다"),
+        ("자유롭습니다", "자유롭다"),
+        ("이롭습니다", "이롭다"),
+        ("해롭습니다", "해롭다"),
+        ("흥미롭습니다", "흥미롭다"),
+        ("신비롭습니다", "신비롭다"),
+        ("슬기롭습니다", "슬기롭다"),
+        ("평화롭습니다", "평화롭다"),
+        ("풍요롭습니다", "풍요롭다"),
+        ("경이롭습니다", "경이롭다"),
+        ("외롭습니다", "외롭다"),
+        ("괴롭습니다", "괴롭다"),
+        ("아름답습니다", "아름답다"),
+        ("가깝습니다", "가깝다"),
+        ("반갑습니다", "반갑다"),
+        ("무겁습니다", "무겁다"),
+        ("가볍습니다", "가볍다"),
+        ("두껍습니다", "두껍다"),
+        ("얇습니다", "얇다"),
+        ("넓습니다", "넓다"),
+        ("좁습니다", "좁다"),
+        ("짧습니다", "짧다"),
+        ("깊습니다", "깊다"),
+        ("굵습니다", "굵다"),
+        ("밝습니다", "밝다"),
+        ("맑습니다", "맑다"),
+        ("춥습니다", "춥다"),
+        ("덥습니다", "덥다"),
+        ("뜨겁습니다", "뜨겁다"),
+        ("차갑습니다", "차갑다"),
+        ("어둡습니다", "어둡다"),
+        ("부드럽습니다", "부드럽다"),
+        ("두렵습니다", "두렵다"),
+        ("부럽습니다", "부럽다"),
+        ("그립습니다", "그립다"),
+        ("귀엽습니다", "귀엽다"),
+        ("고맙습니다", "고맙다"),
+        ("고달픕니다", "고달프다"),
+        ("슬픕니다", "슬프다"),
+        ("기쁩니다", "기쁘다"),
+        ("바쁩니다", "바쁘다"),
+        ("아픕니다", "아프다"),
+        (" 큽니다", " 크다"),
         ("됩니다", "된다"),
+        ("잡습니다", "잡는다"),
+        ("찾습니다", "찾는다"),
+        ("얻습니다", "얻는다"),
+        ("받습니다", "받는다"),
+        ("읽습니다", "읽는다"),
+        ("남습니다", "남는다"),
+        ("먹습니다", "먹는다"),
+        ("닫습니다", "닫는다"),
+        ("막습니다", "막는다"),
+        ("줄어듭니다", "줄어든다"),
+        ("늘어납니다", "늘어난다"),
     ] {
-        for punct in [".", "!", "…", ";", ":", ",", ")", "”", "’"] {
-            let pat = format!("{formal}{punct}");
-            if out.contains(&pat) {
-                let rep = format!("{plain}{punct}");
-                *out = out.replace(&pat, &rep);
+        if out.contains(formal) {
+            let mut search_from = 0usize;
+            while let Some(rel) = out[search_from..].find(formal) {
+                let abs = search_from + rel;
+                let after = &out[abs + formal.len()..];
+                let tail = skip_trailing_inline_citations(after);
+                let cited = tail.len() < after.len();
+                let boundary_ok = tail.is_empty()
+                    || tail.starts_with(['.', '!', '…', ';', ':', ',', ')', '”', '’'])
+                    || (!cited
+                        && (after.starts_with(" (")
+                            || after.starts_with(" —")
+                            || after.starts_with(" –")));
+                if boundary_ok {
+                    out.replace_range(abs..abs + formal.len(), plain);
+                    search_from = abs + plain.len();
+                } else {
+                    search_from = abs + formal.len();
+                }
             }
-        }
-        if out.ends_with(formal) {
-            let new_len = out.len() - formal.len();
-            out.truncate(new_len);
-            out.push_str(plain);
         }
     }
 
@@ -5671,7 +8905,13 @@ pub fn normalize_korean_narration_endings(out: &mut String) {
                 && let Some(last_ch) = prefix.chars().last()
             {
                 let code = last_ch as u32;
+                let ip_has_hangul_stem = last_ch != '입'
+                    || prefix[..prefix.len() - last_ch.len_utf8()]
+                        .chars()
+                        .last()
+                        .is_some_and(|p| ('\u{AC00}'..='\u{D7A3}').contains(&p));
                 if last_ch != '습'
+                    && ip_has_hangul_stem
                     && (0xAC00..=0xD7A3).contains(&code)
                     && (code - 0xAC00) % 28 == 17
                 {
@@ -5713,6 +8953,9 @@ pub fn normalize_korean_narration_endings(out: &mut String) {
         ("투명한다", "투명하다"),
         ("특별한다", "특별하다"),
         ("유용한다", "유용하다"),
+        ("불균형한다", "불균형하다"),
+        ("불완전한다", "불완전하다"),
+        ("부적절한다", "부적절하다"),
         ("필요하지 않는다", "필요하지 않다"),
         ("가능하지 않는다", "가능하지 않다"),
         ("충분하지 않는다", "충분하지 않다"),
@@ -5722,11 +8965,79 @@ pub fn normalize_korean_narration_endings(out: &mut String) {
         }
     }
 
-    // 9. Safe sentence-ending polite `~해요 / ~어요 / ~아요 / ~이야` normalization in non-dialogue prose
-    if !out.contains('“') && !out.contains('‘') {
-        if out.contains("해요.") {
+    // 8b. Copula `<noun>이기도 한다` -> `<noun>이기도 하다` (excluding true `-이-` verb stems)
+    if out.contains("이기도 한다") {
+        let mut fixed = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find("이기도 한다") {
+            let prefix = &rest[..pos];
+            let after = &rest[pos + "이기도 한다".len()..];
+            fixed.push_str(prefix);
+            let stem_with_i = format!("{prefix}이");
+            if is_boundary(after) && !is_korean_ida_verb_stem_before_gido(&stem_with_i) {
+                fixed.push_str("이기도 하다");
+            } else {
+                fixed.push_str("이기도 한다");
+            }
+            rest = after;
+        }
+        fixed.push_str(rest);
+        *out = fixed;
+    }
+
+    // 8c. Fix unambiguous dictionary-lemma verb endings emitted in narration (`받아들이다.`, `[을/를] 줄이다.`).
+    for verb_dict in ["받아들이다", "줄이다", "높이다"] {
+        if out.contains(verb_dict) {
             let mut fixed = String::with_capacity(out.len());
             let mut rest = out.as_str();
+            let repl = match verb_dict {
+                "받아들이다" => "받아들인다",
+                "줄이다" => "줄인다",
+                _ => "높인다",
+            };
+            while let Some(pos) = rest.find(verb_dict) {
+                let prefix = &rest[..pos];
+                let after = &rest[pos + verb_dict.len()..];
+                let clause_start = prefix
+                    .rfind(['.', '!', '?', '\n', ';', '“', '‘'])
+                    .map(|idx| idx + prefix[idx..].chars().next().map_or(1, char::len_utf8))
+                    .unwrap_or(0);
+                let clause_prefix = &prefix[clause_start..];
+                let ok_verb = if verb_dict == "받아들이다" {
+                    true
+                } else {
+                    (clause_prefix.contains("을 ") || clause_prefix.contains("를 "))
+                        && !clause_prefix.trim_end().ends_with("의")
+                        && !(verb_dict == "줄이다"
+                            && ["한", "두", "세", "네", "몇", "여러", "각", "마지막", "첫"]
+                                .iter()
+                                .any(|q| clause_prefix.trim_end().ends_with(q)))
+                };
+                fixed.push_str(prefix);
+                if ok_verb
+                    && is_boundary(after)
+                    && prefix
+                        .chars()
+                        .last()
+                        .is_none_or(|c| !('\u{AC00}'..='\u{D7A3}').contains(&c))
+                {
+                    fixed.push_str(repl);
+                } else {
+                    fixed.push_str(verb_dict);
+                }
+                rest = after;
+            }
+            fixed.push_str(rest);
+            *out = fixed;
+        }
+    }
+
+    // 9. Quote-aware sentence-ending polite `~해요 / ~어요 / ~아요 / ~이야` normalization in non-dialogue prose
+    let normalize_step9_chunk = |chunk: &str| -> String {
+        let mut s = chunk.to_string();
+        if s.contains("해요.") {
+            let mut fixed = String::with_capacity(s.len());
+            let mut rest = s.as_str();
             while let Some(pos) = rest.find("해요.") {
                 let prefix = &rest[..pos];
                 let after = &rest[pos + "해요.".len()..];
@@ -5739,9 +9050,32 @@ pub fn normalize_korean_narration_endings(out: &mut String) {
                 rest = after;
             }
             fixed.push_str(rest);
-            *out = fixed;
+            s = fixed;
+        }
+        if s.contains("하지 않아요") {
+            let mut fixed = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            while let Some(pos) = rest.find("하지 않아요") {
+                let prefix = &rest[..pos];
+                let after = &rest[pos + "하지 않아요".len()..];
+                fixed.push_str(prefix);
+                if after.starts_with(['.', '!', '…', '\n', ')']) {
+                    if is_korean_hada_adjective_stem(prefix) {
+                        fixed.push_str("하지 않다");
+                    } else {
+                        fixed.push_str("하지 않는다");
+                    }
+                } else {
+                    fixed.push_str("하지 않아요");
+                }
+                rest = after;
+            }
+            fixed.push_str(rest);
+            s = fixed;
         }
         for (non_plain, plain) in [
+            ("아니에요.", "아니다."),
+            ("싶어요.", "싶다."),
             ("했어요.", "했다."),
             ("됐어요.", "됐다."),
             ("왔어요.", "왔다."),
@@ -5768,14 +9102,129 @@ pub fn normalize_korean_narration_endings(out: &mut String) {
             ("가요.", "간다."),
             ("네요.", "다."),
             ("군요.", "다."),
+            ("것이죠.", "것이다."),
+            ("거죠.", "거다."),
+            ("이죠.", "이다."),
+            ("있죠.", "있다."),
+            ("없죠.", "없다."),
+            ("같죠.", "같다."),
+            ("맞죠.", "맞다."),
+            ("하죠.", "한다."),
+            ("되죠.", "된다."),
             ("이야.", "이다."),
             ("거야.", "거다."),
+            ("처럼요.", "처럼 말이다."),
         ] {
-            if out.contains(non_plain) {
-                *out = out.replace(non_plain, plain);
+            if s.contains(non_plain) {
+                s = s.replace(non_plain, plain);
             }
         }
+        // Generic `<ㅆ-batchim Hangul>어요` / `<ㅆ-batchim Hangul>죠` -> `<syllable>다` at sentence end
+        for suffix in ["어요", "죠"] {
+            if s.contains(suffix) {
+                let mut fixed = String::with_capacity(s.len());
+                let mut rest = s.as_str();
+                while let Some(pos) = rest.find(suffix) {
+                    let prefix = &rest[..pos];
+                    let after = &rest[pos + suffix.len()..];
+                    fixed.push_str(prefix);
+                    if after.starts_with(['.', '!', '…', '\n', ')'])
+                        && prefix.chars().last().is_some_and(has_korean_ss_batchim)
+                    {
+                        fixed.push('다');
+                    } else {
+                        fixed.push_str(suffix);
+                    }
+                    rest = after;
+                }
+                fixed.push_str(rest);
+                s = fixed;
+            }
+        }
+        // Generic copula `<cons>이에요.` -> `<cons>이다.` and `<vowel>예요.` -> `<vowel>다.`
+        if s.contains("이에요") {
+            let mut fixed = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            while let Some(pos) = rest.find("이에요") {
+                let prefix = &rest[..pos];
+                let after = &rest[pos + "이에요".len()..];
+                fixed.push_str(prefix);
+                let has_cons = prefix.chars().last().is_some_and(|c| {
+                    let code = c as u32;
+                    (0xAC00..=0xD7A3).contains(&code) && (code - 0xAC00) % 28 != 0
+                });
+                if has_cons && after.starts_with(['.', '!', '…', '\n', ')']) {
+                    fixed.push_str("이다");
+                } else {
+                    fixed.push_str("이에요");
+                }
+                rest = after;
+            }
+            fixed.push_str(rest);
+            s = fixed;
+        }
+        if s.contains("예요") {
+            let mut fixed = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            while let Some(pos) = rest.find("예요") {
+                let prefix = &rest[..pos];
+                let after = &rest[pos + "예요".len()..];
+                fixed.push_str(prefix);
+                let has_vowel = prefix.chars().last().is_some_and(|c| {
+                    let code = c as u32;
+                    (0xAC00..=0xD7A3).contains(&code) && (code - 0xAC00) % 28 == 0
+                });
+                if has_vowel && after.starts_with(['.', '!', '…', '\n', ')']) {
+                    fixed.push('다');
+                } else {
+                    fixed.push_str("예요");
+                }
+                rest = after;
+            }
+            fixed.push_str(rest);
+            s = fixed;
+        }
+        s
+    };
+
+    let mut rebuilt = String::with_capacity(out.len());
+    let mut seg_buf = String::new();
+    let mut dq_depth = 0usize;
+    let mut sq_depth = 0usize;
+    for ch in out.chars() {
+        match ch {
+            '“' | '「' => {
+                if dq_depth == 0 && sq_depth == 0 && !seg_buf.is_empty() {
+                    rebuilt.push_str(&normalize_step9_chunk(&seg_buf));
+                    seg_buf.clear();
+                }
+                dq_depth += 1;
+                rebuilt.push(ch);
+            }
+            '”' | '」' => {
+                dq_depth = dq_depth.saturating_sub(1);
+                rebuilt.push(ch);
+            }
+            '‘' | '『' => {
+                if dq_depth == 0 && sq_depth == 0 && !seg_buf.is_empty() {
+                    rebuilt.push_str(&normalize_step9_chunk(&seg_buf));
+                    seg_buf.clear();
+                }
+                sq_depth += 1;
+                rebuilt.push(ch);
+            }
+            '’' | '』' => {
+                sq_depth = sq_depth.saturating_sub(1);
+                rebuilt.push(ch);
+            }
+            _ if dq_depth == 0 && sq_depth == 0 => seg_buf.push(ch),
+            _ => rebuilt.push(ch),
+        }
     }
+    if !seg_buf.is_empty() {
+        rebuilt.push_str(&normalize_step9_chunk(&seg_buf));
+    }
+    *out = rebuilt;
 }
 
 fn is_literal_code_marker_inner(inner: &str) -> bool {
@@ -6225,7 +9674,8 @@ fn fix_english_billion_to_korean(source_text: &str, out: &mut String) {
 fn fix_korean_code_token_particles(out: &mut String) {
     const VOWEL_SUFFIXES: &[&str] = &[
         ".cpp", ".rs", ".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".md", ".sh", ".css", ".txt",
-        ".java", ".swift", ".kt", ".exe", ".wasm", "er]]", "or]]",
+        ".java", ".swift", ".kt", ".exe", ".wasm", "er]]", "or]]", "ash", "esh", "ish", "osh",
+        "ush",
     ];
     for suffix in VOWEL_SUFFIXES {
         for (bad_p, good_p) in [("은", "는"), ("이", "가"), ("을", "를"), ("과", "와")] {
@@ -6248,12 +9698,590 @@ fn fix_korean_code_token_particles(out: &mut String) {
             }
         }
     }
+    const VOWEL_ACRONYMS: &[&str] = &[
+        "API", "CLI", "UI", "UX", "CPU", "GPU", "URI", "OS", "JS", "TS", "CSS", "HTTPS", "TLS",
+        "CORS", "DNS", "SaaS", "K8s",
+    ];
+    for acr in VOWEL_ACRONYMS {
+        for paren_opt in ["", ")"] {
+            let suffix = format!("{acr}{paren_opt}");
+            for (bad_p, good_p) in [("은", "는"), ("이", "가"), ("을", "를"), ("과", "와")] {
+                let pat = format!("{suffix}{bad_p}");
+                let mut search_from = 0usize;
+                while let Some(rel) = out[search_from..].find(&pat) {
+                    let abs = search_from + rel;
+                    let allow_lower_prefix = matches!(*acr, "OS" | "JS" | "TS" | "CSS");
+                    let before_ok = abs == 0
+                        || out[..abs].chars().last().is_some_and(|c| {
+                            !c.is_ascii_alphanumeric()
+                                || (allow_lower_prefix && c.is_ascii_lowercase())
+                        });
+                    let after = &out[abs + pat.len()..];
+                    let ok_boundary = after.is_empty()
+                        || after.starts_with(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
+                        });
+                    if before_ok && ok_boundary {
+                        let p_start = abs + suffix.len();
+                        out.replace_range(p_start..abs + pat.len(), good_p);
+                        search_from = p_start + good_p.len();
+                    } else {
+                        search_from = abs + pat.len();
+                    }
+                }
+            }
+        }
+    }
+    const BATCHIM_L_ACRONYMS: &[&str] = &[
+        "SQL", "HTML", "XML", "YAML", "TOML", "URL", "SSL", "TTL", "ACL", "WSL",
+    ];
+    for acr in BATCHIM_L_ACRONYMS {
+        for paren_opt in ["", ")"] {
+            let suffix = format!("{acr}{paren_opt}");
+            for (bad_p, good_p) in [("는", "은"), ("가", "이"), ("를", "을"), ("와", "과")] {
+                let pat = format!("{suffix}{bad_p}");
+                let mut search_from = 0usize;
+                while let Some(rel) = out[search_from..].find(&pat) {
+                    let abs = search_from + rel;
+                    let allow_lower_prefix = *acr == "SQL";
+                    let before_ok = abs == 0
+                        || out[..abs].chars().last().is_some_and(|c| {
+                            !c.is_ascii_alphanumeric()
+                                || (allow_lower_prefix && c.is_ascii_lowercase())
+                        });
+                    let after = &out[abs + pat.len()..];
+                    let ok_boundary = after.is_empty()
+                        || after.starts_with(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
+                        });
+                    if before_ok && ok_boundary {
+                        let p_start = abs + suffix.len();
+                        out.replace_range(p_start..abs + pat.len(), good_p);
+                        search_from = p_start + good_p.len();
+                    } else {
+                        search_from = abs + pat.len();
+                    }
+                }
+            }
+        }
+    }
+    // Identifier/version digits attached to ASCII letters/punctuation (e.g. `(AV1)는` -> `(AV1)은`, `DDR5은` -> `DDR5는`).
+    for (digit, is_batchim) in [
+        ('0', true),
+        ('1', true),
+        ('3', true),
+        ('6', true),
+        ('7', true),
+        ('8', true),
+        ('2', false),
+        ('4', false),
+        ('5', false),
+        ('9', false),
+    ] {
+        let pairs: &[(&str, &str)] = if is_batchim {
+            &[("는", "은"), ("가", "이"), ("를", "을"), ("와", "과")]
+        } else {
+            &[("은", "는"), ("이", "가"), ("을", "를"), ("과", "와")]
+        };
+        for paren_opt in ["", ")"] {
+            let suffix = format!("{digit}{paren_opt}");
+            for (bad_p, good_p) in pairs {
+                let pat = format!("{suffix}{bad_p}");
+                let mut search_from = 0usize;
+                while let Some(rel) = out[search_from..].find(&pat) {
+                    let abs = search_from + rel;
+                    let prev_is_ident_ascii = out[..abs]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '/' | '.'));
+                    let after = &out[abs + pat.len()..];
+                    let ok_boundary = after.is_empty()
+                        || after.starts_with(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
+                        });
+                    if prev_is_ident_ascii && ok_boundary {
+                        let p_start = abs + suffix.len();
+                        out.replace_range(p_start..abs + pat.len(), good_p);
+                        search_from = p_start + good_p.len();
+                    } else {
+                        search_from = abs + pat.len();
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn fix_korean_morphology_pure(out: &mut String) {
+    if out.contains("습니다") {
+        for (bad_rieul, good_rieul) in [
+            ("길습니다", "깁니다"),
+            ("멀습니다", "멉니다"),
+            ("알습니다", "압니다"),
+            ("만들습니다", "만듭니다"),
+            ("열습니다", "엽니다"),
+            ("살습니다", "삽니다"),
+            ("팔습니다", "팝니다"),
+            ("울습니다", "웁니다"),
+            ("날습니다", "납니다"),
+            ("달습니다", "답니다"),
+            ("들습니다", "듭니다"),
+            ("불습니다", "붑니다"),
+            ("거칠습니다", "거칩니다"),
+            ("드물습니다", "드뭅니다"),
+            ("가늘습니다", "가늡니다"),
+            ("둥글습니다", "둥굽니다"),
+            ("서툴습니다", "서툽니다"),
+        ] {
+            for punct in [".", "!", "?", "…", ",", ";", ":", ")", "”", "’", " ", "\n"] {
+                let pat = format!("{bad_rieul}{punct}");
+                if out.contains(&pat) {
+                    let rep = format!("{good_rieul}{punct}");
+                    *out = out.replace(&pat, &rep);
+                }
+            }
+            if out.ends_with(bad_rieul) {
+                let new_len = out.len() - bad_rieul.len();
+                out.truncate(new_len);
+                out.push_str(good_rieul);
+            }
+        }
+    }
+    if out.contains("씨님") {
+        *out = out.replace("씨님", "씨");
+    }
+    if out.contains("삼할 ") {
+        for noun in ["수", "것", "때", "필요", "뿐"] {
+            let pat = format!("삼할 {noun}");
+            if out.contains(&pat) {
+                let rep = format!("삼을 {noun}");
+                *out = out.replace(&pat, &rep);
+            }
+        }
+    }
+    if out.contains("을 ") {
+        const VERB_FOLLOWS: &[&str] = &[
+            "활용", "사용", "처리", "저장", "입력", "출력", "제공", "수행", "전달", "유지",
+            "생성", "변경", "관리", "보호", "추출", "분석", "개선", "구현",
+        ];
+        const SKIP_ROOT_LAST: &[char] = &['가', '마', '노', '이', '지', '나', '부', '그', '조'];
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find("을 ") {
+            let abs = search_from + rel;
+            let before = &out[..abs];
+            let after = &out[abs + "을 ".len()..];
+            let prev_word_len = before
+                .chars()
+                .rev()
+                .take_while(|c| ('가'..='힣').contains(c))
+                .count();
+            let last_ch = before.chars().last();
+            let vowel_end_ok = prev_word_len >= 2
+                && last_ch.is_some_and(|c| {
+                    let code = c as u32;
+                    (0xAC00..=0xD7A3).contains(&code)
+                        && (code - 0xAC00) % 28 == 0
+                        && !SKIP_ROOT_LAST.contains(&c)
+                });
+            let verb_ok = VERB_FOLLOWS.iter().any(|v| after.starts_with(v));
+            if vowel_end_ok && verb_ok {
+                out.replace_range(abs..abs + "을".len(), "를");
+                search_from = abs + "를 ".len();
+            } else {
+                search_from = abs + "을 ".len();
+            }
+        }
+    }
+    if out.contains("쓰다") {
+        for (bad_dict, good_pass) in [
+            ("라고도 쓰다", "라고도 쓰인다"),
+            ("라고 쓰다", "라고 쓰인다"),
+            ("로도 쓰다", "로도 쓰인다"),
+        ] {
+            for punct in [".", "!", "?", "…", "\n"] {
+                let pat = format!("{bad_dict}{punct}");
+                if out.contains(&pat) {
+                    let rep = format!("{good_pass}{punct}");
+                    *out = out.replace(&pat, &rep);
+                }
+            }
+            if out.ends_with(bad_dict) {
+                let new_len = out.len() - bad_dict.len();
+                out.truncate(new_len);
+                out.push_str(good_pass);
+            }
+        }
+    }
+    if out.contains("스러기") {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find("스러기") {
+            let abs = search_from + rel;
+            let before = &out[..abs];
+            let after = &out[abs + "스러기".len()..];
+            let prev_ok = before
+                .chars()
+                .last()
+                .is_some_and(|c| ('가'..='힣').contains(&c) && c != '부');
+            let after_ok = after.is_empty()
+                || after.starts_with([
+                    ' ', '.', ',', '!', '?', '…', ')', '\n', '까', '때', '는', '도', '만', '가',
+                    '라', '다', '에',
+                ]);
+            if prev_ok && after_ok {
+                out.replace_range(abs..abs + "스러기".len(), "스럽기");
+                search_from = abs + "스럽기".len();
+            } else {
+                search_from = abs + "스러기".len();
+            }
+        }
+    }
+    if out.contains("으로") {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find("으로") {
+            let abs = search_from + rel;
+            let before = &out[..abs];
+            let after = &out[abs + "으로".len()..];
+            let prev_word_len = before
+                .chars()
+                .rev()
+                .take_while(|c| ('가'..='힣').contains(c))
+                .count();
+            let last_is_rieul = before.chars().last().is_some_and(|c| {
+                let code = c as u32;
+                (0xAC00..=0xD7A3).contains(&code) && (code - 0xAC00) % 28 == 8
+            });
+            let after_ok = after.is_empty()
+                || after.starts_with([
+                    ' ', '.', ',', '!', '?', '…', ')', '(', '”', '’', '"', '\'', '\n', ';', ':',
+                    '서', '써', '만', '도', '는', '의', '부', '까',
+                ]);
+            if prev_word_len >= 2 && last_is_rieul && after_ok {
+                out.replace_range(abs..abs + "으로".len(), "로");
+                search_from = abs + "로".len();
+            } else {
+                search_from = abs + "으로".len();
+            }
+        }
+    }
+}
+
+fn dedupe_tautological_korean_apposition(source_text: &str, out: &mut String) {
+    const CONNECTORS: &[&str] = &[
+        ", 즉 ",
+        " 즉, ",
+        ", 곧 ",
+        ", 또는 ",
+        " 또는 ",
+        ", 혹은 ",
+        " 혹은 ",
+    ];
+    for _ in 0..4 {
+        let mut changed = false;
+        'conn_loop: for conn in CONNECTORS {
+            let mut search_from = 0usize;
+            while let Some(rel) = out[search_from..].find(conn) {
+                let conn_pos = search_from + rel;
+                let before = &out[..conn_pos];
+                let clause_start = before
+                    .rfind(['.', '!', '?', '\n', ':', ';', '(', '“', '‘'])
+                    .map(|idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8))
+                    .unwrap_or(0);
+                let clause = before[clause_start..].trim_start();
+                let rhs = &out[conn_pos + conn.len()..];
+
+                let mut split_offsets = vec![0usize];
+                for (b_idx, ch) in clause.char_indices() {
+                    if ch == ' ' && b_idx + 1 < clause.len() {
+                        split_offsets.push(b_idx + 1);
+                    }
+                }
+                for offset in split_offsets {
+                    let cand_lhs = clause[offset..].trim();
+                    let lhs_chars = cand_lhs.chars().count();
+                    let hangul_cnt = cand_lhs.chars().filter(|c| ('가'..='힣').contains(c)).count();
+                    if (2..=32).contains(&lhs_chars)
+                        && hangul_cnt >= 2
+                        && !cand_lhs.contains(['"', '“', '”', '‘', '’', '(', ')', '[', ']', ','])
+                        && !source_text.contains(cand_lhs)
+                        && rhs.starts_with(cand_lhs)
+                    {
+                        let after_rhs = &rhs[cand_lhs.len()..];
+                        let next_ok = after_rhs.chars().next().is_some_and(|c| {
+                            matches!(c, '은' | '는' | '이' | '가' | '을' | '를' | '란' | '도' | ',' | ' ')
+                        });
+                        if next_ok {
+                            let lhs_trim_len = cand_lhs.len();
+                            let before_trim_end = before.trim_end().len();
+                            let replace_start = before_trim_end.saturating_sub(lhs_trim_len);
+                            if out.is_char_boundary(replace_start)
+                                && before[replace_start..before_trim_end] == *cand_lhs
+                            {
+                                let replace_end = conn_pos + conn.len() + lhs_trim_len;
+                                let replacement = cand_lhs.to_string();
+                                out.replace_range(replace_start..replace_end, &replacement);
+                                changed = true;
+                                break 'conn_loop;
+                            }
+                        }
+                    }
+                }
+                search_from = conn_pos + conn.len();
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn normalize_korean_japanese_interpunct(out: &mut String) {
+    if !out.contains('・') {
+        return;
+    }
+    let mut rebuilt = Vec::new();
+    for line in out.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('・') {
+            let indent = &line[..line.len() - trimmed.len()];
+            let body = rest.trim_start();
+            if body.is_empty() {
+                rebuilt.push(line.replace('・', "·"));
+            } else {
+                rebuilt.push(format!("{indent}· {}", body.replace('・', "·")));
+            }
+        } else {
+            rebuilt.push(line.replace('・', "·"));
+        }
+    }
+    let trailing_nl = out.ends_with('\n');
+    *out = rebuilt.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+}
+
+fn fix_korean_inverted_rating_scale(source_text: &str, out: &mut String) {
+    if !source_text.to_ascii_lowercase().contains("out of") || !out.contains("점 만점에 ") {
+        return;
+    }
+    let marker = "점 만점에 ";
+    let Some(pos) = out.find(marker) else {
+        return;
+    };
+    let before = &out[..pos];
+    let num1_start = before
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| c.is_ascii_digit() || c == '.')
+        .last()
+        .map(|(i, _)| i);
+    let Some(n1_start) = num1_start else {
+        return;
+    };
+    let num1_str = &before[n1_start..];
+    let after = &out[pos + marker.len()..];
+    let num2_len = after
+        .char_indices()
+        .take_while(|&(_, c)| c.is_ascii_digit() || c == '.')
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    if num2_len == 0 {
+        return;
+    }
+    let num2_str = &after[..num2_len];
+    if let (Ok(v1), Ok(v2)) = (num1_str.parse::<f64>(), num2_str.parse::<f64>())
+        && v1 > 0.0
+        && v1 < v2
+    {
+        let swapped = format!("{num2_str}{marker}{num1_str}");
+        out.replace_range(n1_start..pos + marker.len() + num2_len, &swapped);
+    }
+}
+
+fn convert_korean_plain_clause_ending_to_polite(clause: &str) -> Option<String> {
+    let trimmed = clause.trim_end();
+    if !trimmed.ends_with('다') {
+        return None;
+    }
+    if let Some(before_nida) = trimmed.strip_suffix("니다")
+        && before_nida.chars().last().is_some_and(|c| {
+            let code = c as u32;
+            (0xAC00..=0xD7A3).contains(&code) && (code - 0xAC00) % 28 == 17
+        })
+    {
+        return None;
+    }
+    for (plain_suf, polite_suf) in [
+        ("아니다", "아닙니다"),
+        ("한다", "합니다"),
+        ("된다", "됩니다"),
+        ("이다", "입니다"),
+        ("있다", "있습니다"),
+        ("없다", "없습니다"),
+        ("같다", "같습니다"),
+        ("좋다", "좋습니다"),
+        ("많다", "많습니다"),
+        ("적다", "적습니다"),
+        ("작다", "작습니다"),
+        ("높다", "높습니다"),
+        ("낮다", "낮습니다"),
+        ("넓다", "넓습니다"),
+        ("좁다", "좁습니다"),
+        ("않다", "않습니다"),
+        ("본다", "봅니다"),
+        ("온다", "옵니다"),
+        ("간다", "갑니다"),
+        ("준다", "줍니다"),
+        ("난다", "납니다"),
+        ("진다", "집니다"),
+    ] {
+        if let Some(stem) = trimmed.strip_suffix(plain_suf) {
+            return Some(format!("{stem}{polite_suf}"));
+        }
+    }
+    let before_da = trimmed.strip_suffix('다')?;
+    let last_ch = before_da.chars().last()?;
+    let code = last_ch as u32;
+    if !(0xAC00..=0xD7A3).contains(&code) {
+        return None;
+    }
+    let jong = (code - 0xAC00) % 28;
+    if jong == 20 {
+        return Some(format!("{before_da}습니다"));
+    }
+    if let Some(stem_before_neun) = before_da.strip_suffix('는')
+        && stem_before_neun
+            .chars()
+            .last()
+            .is_some_and(has_korean_final_consonant)
+    {
+        return Some(format!("{stem_before_neun}습니다"));
+    }
+    let stem_prefix = &before_da[..before_da.len() - last_ch.len_utf8()];
+    if jong == 0 {
+        let with_b = char::from_u32(code + 17)?;
+        return Some(format!("{stem_prefix}{with_b}니다"));
+    }
+    if jong == 4 && !matches!(last_ch, '는' | '은' | '인' | '운') {
+        let with_b = char::from_u32(code - 4 + 17)?;
+        return Some(format!("{stem_prefix}{with_b}니다"));
+    }
+    None
+}
+
+fn convert_korean_plain_endings_to_polite(out: &mut String) {
+    let mut result = String::with_capacity(out.len() + 16);
+    let mut rest = out.as_str();
+    while !rest.is_empty() {
+        let next_delim = rest
+            .char_indices()
+            .find(|&(idx, c)| {
+                matches!(c, '.' | '!' | '\n')
+                    || rest[idx..].starts_with(" —")
+                    || rest[idx..].starts_with(" –")
+            });
+        match next_delim {
+            Some((idx, ch)) => {
+                let delim_len = if rest[idx..].starts_with(" —") || rest[idx..].starts_with(" –") {
+                    rest[idx..]
+                        .chars()
+                        .take(2)
+                        .map(|c| c.len_utf8())
+                        .sum::<usize>()
+                } else {
+                    ch.len_utf8()
+                };
+                let chunk = &rest[..idx];
+                if let Some(polite) = convert_korean_plain_clause_ending_to_polite(chunk) {
+                    result.push_str(&polite);
+                } else {
+                    result.push_str(chunk);
+                }
+                result.push_str(&rest[idx..idx + delim_len]);
+                rest = &rest[idx + delim_len..];
+            }
+            None => {
+                if let Some(polite) = convert_korean_plain_clause_ending_to_polite(rest) {
+                    result.push_str(&polite);
+                } else {
+                    result.push_str(rest);
+                }
+                break;
+            }
+        }
+    }
+    *out = result;
+}
+
+fn strip_redundant_english_gloss_parens(out: &mut String) {
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(pos) = lower.find(" (english:") else {
+            break;
+        };
+        let after_marker = pos + " (english:".len();
+        let Some(rel_close) = out[after_marker..].find(')') else {
+            break;
+        };
+        let close_idx = after_marker + rel_close;
+        let inner = out[after_marker..close_idx].trim();
+        let before_lower = out[..pos].trim_end().to_ascii_lowercase();
+        let kept: Vec<&str> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty() && !before_lower.ends_with(&item.to_ascii_lowercase()))
+            .collect();
+        if kept.is_empty() {
+            out.replace_range(pos..=close_idx, "");
+        } else {
+            let replacement = format!(" ({})", kept.join(", "));
+            out.replace_range(pos..=close_idx, &replacement);
+        }
+    }
+}
+
+fn strip_redundant_japanese_gloss_parens(out: &mut String) {
+    for (open_pat, close_ch) in [
+        ("（日本語：", '）'),
+        ("（日本語:", '）'),
+        ("(日本語：", ')'),
+        ("(日本語:", ')'),
+        (" (Japanese:", ')'),
+        ("（Japanese:", '）'),
+        (" (japanese:", ')'),
+        ("（japanese:", '）'),
+    ] {
+        loop {
+            let Some(pos) = out.find(open_pat) else {
+                break;
+            };
+            let after_marker = pos + open_pat.len();
+            let Some(rel_close) = out[after_marker..].find(close_ch) else {
+                break;
+            };
+            let close_idx = after_marker + rel_close;
+            let inner = out[after_marker..close_idx].trim();
+            let before_trimmed = out[..pos].trim_end();
+            if !inner.is_empty()
+                && (before_trimmed.ends_with(inner)
+                    || before_trimmed
+                        .to_ascii_lowercase()
+                        .ends_with(&inner.to_ascii_lowercase()))
+            {
+                let close_end = close_idx + close_ch.len_utf8();
+                out.replace_range(pos..close_end, "");
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 pub fn postprocess_translation_output(
     source_text: &str,
     target_language: &str,
-    _style: &str,
+    style: &str,
     mut out: String,
 ) -> String {
     let norm_target = normalize_target_language_for_hy_mt2(target_language);
@@ -6265,6 +10293,32 @@ pub fn postprocess_translation_output(
 
     // 1. Target-specific rules for Korean outputs ONLY (zero cross-language interference).
     if norm_target == "Korean" {
+        normalize_korean_japanese_interpunct(&mut out);
+        if !src_trimmed.contains(['"', '“', '”', '「', '」', '『', '』', '«', '»', '„']) {
+            let t = out.trim();
+            if t.chars().count() >= 25 {
+                let unwrapped = if t.starts_with('“')
+                    && t.ends_with('”')
+                    && t.matches('“').count() == 1
+                    && t.matches('”').count() == 1
+                {
+                    Some(&t['“'.len_utf8()..t.len() - '”'.len_utf8()])
+                } else if t.starts_with('「')
+                    && t.ends_with('」')
+                    && t.matches('「').count() == 1
+                    && t.matches('」').count() == 1
+                {
+                    Some(&t['「'.len_utf8()..t.len() - '」'.len_utf8()])
+                } else if t.starts_with('"') && t.ends_with('"') && t.matches('"').count() == 2 {
+                    Some(&t[1..t.len() - 1])
+                } else {
+                    None
+                };
+                if let Some(inner) = unwrapped {
+                    out = inner.trim().to_string();
+                }
+            }
+        }
         if out.starts_with("already ") {
             out = out.replacen("already ", "이미 ", 1);
         }
@@ -6281,6 +10335,9 @@ pub fn postprocess_translation_output(
         }
         if source_text.contains("移植") && out.contains("移植") {
             out = out.replace("에移植", "에 이식").replace("移植", "이식");
+        }
+        if source_text.to_ascii_lowercase().contains("hereby") && out.contains(" 본으로 ") {
+            out = out.replace(" 본으로 ", " 이로써 ");
         }
 
         // Normalize Japanese/Western dialogue quote characters to Korean typography.
@@ -6302,39 +10359,239 @@ pub fn postprocess_translation_output(
 
         // General numeracy and morphological normalization
         fix_english_billion_to_korean(source_text, &mut out);
+        fix_korean_inverted_rating_scale(source_text, &mut out);
         fix_korean_code_token_particles(&mut out);
+        dedupe_tautological_korean_apposition(source_text, &mut out);
+        fix_korean_morphology_pure(&mut out);
 
         let is_dialogue = is_dialogue_segment(source_text);
+        let is_bullet = split_list_bullet_prefix(source_text).is_some();
+        let is_ui_polite = style.trim() == "ui_polite"
+            || (!is_bullet && is_short_ui_polite_notice(source_text, &out, style));
         if is_dialogue {
             if crate::ai::detect_dialogue_register(source_text)
                 == crate::ai::DialogueRegister::Casual
             {
                 enforce_casual_korean_dialogue(&mut out);
             }
+        } else if is_ui_polite {
+            convert_korean_plain_endings_to_polite(&mut out);
+            fix_korean_morphology_pure(&mut out);
         } else {
             normalize_korean_narration_endings(&mut out);
+            if style.trim() == "novel"
+                && !source_has_prohibition_or_request(source_text)
+                && out.contains("주세요")
+            {
+                let mut rebuilt = String::with_capacity(out.len());
+                let mut dq_depth = 0usize;
+                let mut sq_depth = 0usize;
+                let mut idx = 0usize;
+                while idx < out.len() {
+                    let rest = &out[idx..];
+                    let ch = rest.chars().next().unwrap();
+                    match ch {
+                        '“' | '「' => {
+                            dq_depth += 1;
+                            rebuilt.push(ch);
+                            idx += ch.len_utf8();
+                        }
+                        '”' | '」' => {
+                            dq_depth = dq_depth.saturating_sub(1);
+                            rebuilt.push(ch);
+                            idx += ch.len_utf8();
+                        }
+                        '‘' | '『' => {
+                            sq_depth += 1;
+                            rebuilt.push(ch);
+                            idx += ch.len_utf8();
+                        }
+                        '’' | '』' => {
+                            sq_depth = sq_depth.saturating_sub(1);
+                            rebuilt.push(ch);
+                            idx += ch.len_utf8();
+                        }
+                        _ if dq_depth == 0
+                            && sq_depth == 0
+                            && rest.starts_with("주세요")
+                            && rest["주세요".len()..].starts_with(['.', '!', '…']) =>
+                        {
+                            let prev_ch = rebuilt.chars().last();
+                            if prev_ch == Some(' ') {
+                                rebuilt.push_str("달라");
+                            } else if prev_ch.is_some_and(|p| ('가'..='힣').contains(&p)) {
+                                rebuilt.push_str(" 달라");
+                            } else {
+                                rebuilt.push_str("주세요");
+                            }
+                            idx += "주세요".len();
+                        }
+                        _ => {
+                            rebuilt.push(ch);
+                            idx += ch.len_utf8();
+                        }
+                    }
+                }
+                out = rebuilt;
+            }
+            if split_list_bullet_prefix(source_text).is_some()
+                && !source_text.contains('\n')
+                && !source_has_prohibition_or_request(source_text)
+                && out.contains("하세요")
+            {
+                let mut fixed_bullet = String::with_capacity(out.len());
+                let mut rest_b = out.as_str();
+                while let Some(pos) = rest_b.find("하세요") {
+                    let prefix = &rest_b[..pos];
+                    let after = &rest_b[pos + "하세요".len()..];
+                    fixed_bullet.push_str(prefix);
+                    let ok_boundary = after.is_empty()
+                        || after.starts_with(['.', '!', ' ', '(', '[', '\n', ',', ';']);
+                    if ok_boundary {
+                        if is_korean_hada_adjective_stem(prefix) {
+                            fixed_bullet.push_str("하다");
+                        } else {
+                            fixed_bullet.push_str("한다");
+                        }
+                    } else {
+                        fixed_bullet.push_str("하세요");
+                    }
+                    rest_b = after;
+                }
+                fixed_bullet.push_str(rest_b);
+                out = fixed_bullet;
+            }
+            if split_list_bullet_prefix(source_text).is_some()
+                && !source_text.contains('\n')
+                && !source_has_prohibition_or_request(source_text)
+                && out.contains("지 마세요")
+            {
+                let mut fixed_maseyo = String::with_capacity(out.len());
+                let mut rest_m = out.as_str();
+                while let Some(pos) = rest_m.find("지 마세요") {
+                    let prefix = &rest_m[..pos];
+                    let after = &rest_m[pos + "지 마세요".len()..];
+                    fixed_maseyo.push_str(prefix);
+                    let ok_boundary = after.is_empty()
+                        || after.starts_with(['.', '!', ' ', '(', '[', '\n', ',', ';']);
+                    if ok_boundary {
+                        fixed_maseyo.push_str("지 않는다");
+                    } else {
+                        fixed_maseyo.push_str("지 마세요");
+                    }
+                    rest_m = after;
+                }
+                fixed_maseyo.push_str(rest_m);
+                out = fixed_maseyo;
+            }
+            if split_list_bullet_prefix(source_text).is_some()
+                && !source_text.contains('\n')
+                && !source_has_prohibition_or_request(source_text)
+                && out.contains("하기")
+            {
+                let mut fixed_hagi = String::with_capacity(out.len());
+                let mut rest_h = out.as_str();
+                while let Some(pos) = rest_h.find("하기") {
+                    let prefix = &rest_h[..pos];
+                    let after = &rest_h[pos + "하기".len()..];
+                    fixed_hagi.push_str(prefix);
+                    let mut rev = prefix.chars().rev();
+                    let last_hangul = rev.next().is_some_and(|c| ('가'..='힣').contains(&c));
+                    let prev_ok = rev
+                        .next()
+                        .is_none_or(|c| ('가'..='힣').contains(&c) || c.is_whitespace());
+                    let after_after_dot = after.strip_prefix('.').unwrap_or(after);
+                    let ok_after = after.is_empty()
+                        || after == "."
+                        || after_after_dot.starts_with(" (#")
+                        || after_after_dot.starts_with(" ([#")
+                        || after_after_dot.starts_with(" (http")
+                        || after_after_dot.starts_with(" ([http")
+                        || after_after_dot.starts_with(" (@")
+                        || after_after_dot.starts_with(" [")
+                        || (after_after_dot.starts_with(" (")
+                            && strip_parenthetical_metadata_for_audit(after_after_dot)
+                                .trim_end_matches(['.', '!', '\n', ' '])
+                                .is_empty());
+                    if last_hangul
+                        && prev_ok
+                        && !prefix.ends_with("더")
+                        && !is_korean_hada_adjective_stem(prefix)
+                        && ok_after
+                    {
+                        fixed_hagi.push_str("한다");
+                    } else {
+                        fixed_hagi.push_str("하기");
+                    }
+                    rest_h = after;
+                }
+                fixed_hagi.push_str(rest_h);
+                out = fixed_hagi;
+            }
+            fix_korean_morphology_pure(&mut out);
         }
     }
 
     // 2. Universal repairs applied across ALL source <-> target language pairs
     strip_hallucinated_marker_urls(source_text, &mut out);
-    if norm_target == "English" && out.contains("slot slots") {
-        out = out.replace("slot slots", "slots");
+    if norm_target == "English" {
+        if out.contains("slot slots") {
+            out = out.replace("slot slots", "slots");
+        }
+        strip_redundant_english_gloss_parens(&mut out);
+    } else if norm_target == "Japanese" {
+        strip_redundant_japanese_gloss_parens(&mut out);
     }
     repair_inline_markers(source_text, &mut out);
     strip_hallucinated_marker_urls(source_text, &mut out);
     strip_spurious_question_mark(source_text, &mut out);
+    if !src_trimmed.starts_with(['"', '“', '”', '‘', '’', '「', '」', '『', '』']) {
+        let trimmed_start = out.trim_start();
+        if let Some(first_ch) = trimmed_start.chars().next() {
+            let remove_stray = matches!(first_ch, '”' | '’' | '」' | '』')
+                || (first_ch == '“' && out.matches('“').count() > out.matches('”').count())
+                || (first_ch == '"' && out.matches('"').count() % 2 == 1);
+            if remove_stray {
+                out = trimmed_start[first_ch.len_utf8()..]
+                    .trim_start()
+                    .to_string();
+            }
+        }
+    }
     if !source_text.contains('\n')
-        && let Some((bullet, _)) = split_list_bullet_prefix(source_text)
+        && let Some((bullet, src_body)) = split_list_bullet_prefix(source_text)
     {
+        let ko_bullet = if norm_target == "Korean" && bullet.trim() == "・" {
+            "· "
+        } else {
+            bullet
+        };
         let trimmed_out = out.trim_start();
-        if !trimmed_out.is_empty()
-            && !trimmed_out.starts_with('-')
-            && !trimmed_out.starts_with('*')
-            && !trimmed_out.starts_with('•')
-            && !trimmed_out.starts_with('·')
-        {
-            out = format!("{bullet}{trimmed_out}");
+        if let Some((scope_prefix, _)) = split_changelog_scope_prefix(src_body) {
+            let mut clean_out = trimmed_out
+                .strip_prefix("- ")
+                .or_else(|| trimmed_out.strip_prefix("* "))
+                .or_else(|| trimmed_out.strip_prefix("• "))
+                .or_else(|| trimmed_out.strip_prefix("· "))
+                .or_else(|| trimmed_out.strip_prefix("・ "))
+                .or_else(|| trimmed_out.strip_prefix('・'))
+                .unwrap_or(trimmed_out)
+                .trim_start();
+            let scope_tag = scope_prefix.trim();
+            if clean_out.len() >= scope_tag.len()
+                && clean_out.is_char_boundary(scope_tag.len())
+                && clean_out[..scope_tag.len()].eq_ignore_ascii_case(scope_tag)
+            {
+                let after_scope = &clean_out[scope_tag.len()..];
+                if after_scope.is_empty() || after_scope.starts_with(char::is_whitespace) {
+                    clean_out = after_scope.trim_start();
+                }
+            }
+            if !clean_out.is_empty() {
+                out = format!("{ko_bullet}{scope_prefix}{clean_out}");
+            }
+        } else if !trimmed_out.is_empty() && split_list_bullet_prefix(trimmed_out).is_none() {
+            out = format!("{ko_bullet}{trimmed_out}");
         }
     }
     out
@@ -6450,8 +10707,8 @@ fn estimate_max_output_tokens_for_prompt(
         norm_target,
         "Korean" | "Japanese" | "Chinese" | "Traditional Chinese"
     );
-    let est = if has_hanzi && !target_is_cjk {
-        source_token_len.saturating_mul(3).saturating_add(56)
+    let est = if (has_hanzi && !target_is_cjk) || source_text.matches('[').count() >= 4 {
+        source_token_len.saturating_mul(3).saturating_add(64)
     } else if source_token_len <= 24 {
         source_token_len.saturating_mul(2).saturating_add(36)
     } else {
@@ -7827,6 +12084,164 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bench corpus runner via HYMT2_BENCH_CORPUS/HYMT2_BENCH_OUT"]
+    fn run_wave_corpus_benchmark() {
+        #[derive(serde::Deserialize)]
+        struct BenchGlossary {
+            source: String,
+            #[serde(default)]
+            aliases: Vec<String>,
+            translation: String,
+            #[serde(default)]
+            dnt: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct BenchCase {
+            id: usize,
+            genre: String,
+            #[serde(default)]
+            page_title: String,
+            style: String,
+            target_lang: String,
+            text: String,
+            #[serde(default)]
+            glossary: Vec<BenchGlossary>,
+        }
+
+        let corpus_path = std::env::var("HYMT2_BENCH_CORPUS")
+            .expect("HYMT2_BENCH_CORPUS env var required");
+        let out_path = std::env::var("HYMT2_BENCH_OUT")
+            .expect("HYMT2_BENCH_OUT env var required");
+        let raw_json = fs::read_to_string(&corpus_path).expect("read corpus json");
+        let cases: Vec<BenchCase> = serde_json::from_str(&raw_json).expect("parse corpus json");
+
+        let local_app = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .expect("LOCALAPPDATA env missing");
+        let models_dir = local_app
+            .join("com.appleout.transratebrowser")
+            .join("models");
+        let engine = HyMt2Engine::new(models_dir);
+        let mut settings = AppSettings::default();
+        settings.provider = crate::model::ProviderKind::HyMt2;
+        settings.model = DEFAULT_HY_MT2_MODEL_ID.to_string();
+
+        let backend = engine.ensure_backend().expect("ensure_backend");
+        let spec = engine
+            .resolve_worker_model_spec(&settings)
+            .expect("resolve_worker_model_spec");
+        let mut model_params = LlamaModelParams::default().with_n_gpu_layers(spec.n_gpu_layers);
+        if spec.n_gpu_layers > 0 {
+            model_params = model_params.with_split_mode(LlamaSplitMode::None);
+            if let Some(dev_idx) = spec.preferred_device_index
+                && let Ok(pinned) = LlamaModelParams::default()
+                    .with_n_gpu_layers(spec.n_gpu_layers)
+                    .with_split_mode(LlamaSplitMode::None)
+                    .with_devices(&[dev_idx])
+            {
+                model_params = pinned;
+            }
+        }
+        let model = LlamaModel::load_from_file(&backend, &spec.file_path, &model_params)
+            .expect("load model");
+        let mut session = HyMt2Session::new(
+            &backend,
+            &model,
+            spec.ctx_size,
+            spec.threads,
+            spec.n_gpu_layers,
+        )
+        .expect("create session");
+        let chat_template = model.chat_template(None).ok();
+        let tmpl_raw = model
+            .meta_val_str("tokenizer.chat_template")
+            .unwrap_or_default();
+        let uses_hy_template = tmpl_raw.contains("hy_User") || tmpl_raw.contains("hy_Assistant");
+        let cancel = CancellationToken::new();
+
+        let mut report = String::new();
+        let mut retried_count = 0usize;
+        let mut lp_sum = 0.0f64;
+        let mut w4_sum = 0.0f64;
+        let mut total_ms = 0u128;
+
+        for c in &cases {
+            let topic = sanitize_page_title_context(&c.page_title);
+            let rules: Vec<crate::ai::GlossaryRule> = c
+                .glossary
+                .iter()
+                .map(|g| crate::ai::GlossaryRule {
+                    source: g.source.clone(),
+                    aliases: g.aliases.clone(),
+                    translation: g.translation.clone(),
+                    alternatives: String::new(),
+                    do_not_translate: g.dnt,
+                    reading: String::new(),
+                })
+                .collect();
+            let mut history = Vec::new();
+            let t0 = std::time::Instant::now();
+            let (out, conf, retried) = translate_segment_sequential_with_metrics(
+                &mut session,
+                &model,
+                uses_hy_template,
+                chat_template.as_ref(),
+                &c.text,
+                &c.target_lang,
+                &c.style,
+                topic.as_deref(),
+                &rules,
+                &mut history,
+                spec.ctx_size,
+                &cancel,
+            )
+            .expect("segment translation failed");
+            let elapsed_ms = t0.elapsed().as_millis();
+            total_ms += elapsed_ms;
+            if retried {
+                retried_count += 1;
+            }
+            lp_sum += f64::from(conf.avg_logprob);
+            w4_sum += f64::from(conf.min_win4_logprob);
+
+            let header = format!(
+                "=== [{:02}] {} (style={}, tgt={}, {}ms, topic={}, avg_lp={:.3}, min_w4={:.3}, toks={}, retried={}) ===",
+                c.id,
+                c.genre,
+                c.style,
+                c.target_lang,
+                elapsed_ms,
+                topic.as_deref().unwrap_or(""),
+                conf.avg_logprob,
+                conf.min_win4_logprob,
+                conf.token_count,
+                retried
+            );
+            report.push_str(&header);
+            report.push('\n');
+            report.push_str("SRC: ");
+            report.push_str(&c.text);
+            report.push('\n');
+            report.push_str("OUT: ");
+            report.push_str(&out);
+            report.push_str("\n\n");
+        }
+
+        let n = cases.len().max(1) as f64;
+        let summary = format!(
+            "SUMMARY: cases={} retried={} mean_avg_lp={:.4} mean_min_w4={:.4} total_ms={}\n",
+            cases.len(),
+            retried_count,
+            lp_sum / n,
+            w4_sum / n,
+            total_ms
+        );
+        report.push_str(&summary);
+        fs::write(&out_path, &report).expect("write bench out");
+        println!("{summary}");
+    }
+
+    #[test]
     fn universal_nvidia_amd_intel_cpu_selection_and_allocation_work() {
         let mut settings = AppSettings::default();
         settings.hardware_acceleration = true;
@@ -8173,5 +12588,1054 @@ mod tests {
             "PostgreSQLはSQL準拠のリレーショナルデータベース（RDBMS）です。",
             "Japanese"
         ));
+    }
+
+    #[test]
+    fn wave4_strict_systemic_quality_guards_work() {
+        let short_bullet_prompt = format_single_prompt_ext_with_topic(
+            "- Stabilize never type",
+            "한국어",
+            "literal",
+            Some("rust/RELEASES.md"),
+            &[],
+            &[],
+            false,
+        );
+        assert!(short_bullet_prompt.contains("Topic: rust/RELEASES.md"));
+
+        let unwrapped = unwrap_markdown_links_for_translation(
+            "- [Lint against repeated #[repr(..)] attributes](https://github.com/rust-lang/rust/pull/1) and [[0|PCIe]]",
+        );
+        assert!(unwrapped.contains("Lint against repeated #[repr(..)] attributes"));
+        assert!(unwrapped.contains("[[0|PCIe]]"));
+        assert!(!unwrapped.contains("]("));
+
+        let cleaned_echo = clean_hy_mt2_output(
+            "[원본 텍스트]\n- 반복되는 #[repr(..)] 속성에 대한 린트를 추가했다.\n[원본 텍스트]",
+        );
+        assert_eq!(
+            cleaned_echo,
+            "- 반복되는 #[repr(..)] 속성에 대한 린트를 추가했다."
+        );
+
+        let glossary = vec![crate::ai::GlossaryRule {
+            source: "CERN".to_string(),
+            aliases: vec![],
+            translation: "유럽입자물리연구소(CERN)".to_string(),
+            alternatives: String::new(),
+            do_not_translate: false,
+            reading: String::new(),
+        }];
+        let pre = apply_glossary_pre_substitute("CERN (the lab) runs the LHC.", &glossary);
+        assert!(!pre.contains("유럽입자물리연구소(유럽입자물리연구소"));
+        let mut spaced_post = "유럽 입자물리연구소(CERN)는 LHC를 운영한다.".to_string();
+        apply_glossary_post_enforce("CERN runs the LHC.", &mut spaced_post, &glossary);
+        assert!(!spaced_post.contains("유럽입자물리연구소(유럽입자물리연구소"));
+
+        let mut alt_paren_post = "이 장비는 유럽 핵공학 연구기구(CERN)가 건설했다.".to_string();
+        apply_glossary_post_enforce(
+            "It was built by the European Organization for Nuclear Research (CERN).",
+            &mut alt_paren_post,
+            &glossary,
+        );
+        assert_eq!(alt_paren_post, "이 장비는 유럽 핵공학 연구기구(CERN)가 건설했다.");
+
+        assert!(has_korean_grammar_or_register_defect(
+            "- Backports change\n- Stabilize never type",
+            "- 변경 사항을 반영한다.\n- Stabilize는 절대 사용하지 마세요.",
+            "Korean"
+        ));
+
+        let mut morph = "이 기술의 역사가 길습니다. 암세포를 표적으로 삼할 수 있다.".to_string();
+        fix_korean_morphology_pure(&mut morph);
+        normalize_korean_narration_endings(&mut morph);
+        assert_eq!(
+            morph,
+            "이 기술의 역사가 길다. 암세포를 표적으로 삼을 수 있다."
+        );
+
+        assert!(!has_numeric_or_marker_loss(
+            "Revenue reached 1.5 billion across 10,000 stores in 2026.",
+            "2026년 1만 개 매장에서 매출이 15억에 도달했다."
+        ));
+        assert!(has_numeric_or_marker_loss(
+            "In 2026 [[0|PCIe]] latency stayed low.",
+            "지연 시간이 낮게 유지되었다."
+        ));
+
+        assert!(has_korean_grammar_or_register_defect(
+            "CAR-T targets cancer cells.",
+            "암세포를 표적으로 삼할 수 있다.",
+            "Korean"
+        ));
+        assert!(has_korean_grammar_or_register_defect(
+            "The history is long.",
+            "역사가 길습니다.",
+            "Korean"
+        ));
+        assert!(!has_korean_grammar_or_register_defect(
+            "The history is long.",
+            "역사가 길다.",
+            "Korean"
+        ));
+
+        let long_src = "EUV lithography systems reflect extreme ultraviolet light off multilayer mirrors in vacuum.";
+        assert!(has_repetition_or_truncation(long_src, "극자외선 노광", "Korean"));
+        assert!(has_untranslated_prose_residue(
+            "This treaty regulated industrial monopolies and trusts across interstate commerce.",
+            "This treaty regulated industrial monopolies across 주간 상거래.",
+            "Korean"
+        ));
+
+        let bad_conf = ConfidenceSummary {
+            avg_logprob: -0.05,
+            min_win4_logprob: -0.20,
+            token_count: 14,
+        };
+        let clean_conf = ConfidenceSummary {
+            avg_logprob: -0.14,
+            min_win4_logprob: -0.55,
+            token_count: 14,
+        };
+        let bad_text = "암세포를 표적으로 삼할 수 있다.";
+        let bad_report = evaluate_translation_quality(
+            "CAR-T targets cancer cells.",
+            bad_text,
+            "Korean",
+            "literal",
+        );
+        assert!(bad_report.defect_count() > 0);
+        assert!(should_prefer_retry_candidate_with_report(
+            "CAR-T targets cancer cells.",
+            "Korean",
+            "literal",
+            bad_text,
+            bad_conf,
+            bad_report,
+            "암세포를 표적으로 삼을 수 있다.",
+            clean_conf,
+            false,
+        ));
+    }
+
+    #[test]
+    fn phase1_accuracy_and_critic_guards_work() {
+        let two_sent = "First sentence explains extreme ultraviolet light. Second sentence focuses on multilayer mirror substrates.";
+        let split_sdr = split_paragraph_sentences_for_refinement(two_sent).unwrap();
+        assert_eq!(split_sdr.len(), 2);
+        assert!(split_long_paragraph_sentences(two_sent).is_none());
+
+        assert!(has_unexpected_script_glitch(
+            "東京都港区港南（品川駅前）に本社を置く。",
+            "도쿄 미나토구 고난(hinagawa 역 앞)에 본사가 있다.",
+            "Korean"
+        ));
+        assert!(!has_unexpected_script_glitch(
+            "PostgreSQL supports RDBMS workloads.",
+            "PostgreSQL은 RDBMS 워크로드를 지원한다.",
+            "Korean"
+        ));
+
+        assert!(has_repetition_or_truncation(
+            "Sony headquarters is in Minato, Tokyo.",
+            "본사는 도쿄 도쿄도 미나토구에 있다.",
+            "Korean"
+        ));
+
+        assert!(has_korean_grammar_or_register_defect(
+            "- Stabilize never type",
+            "- Stabilize는 절대 사용하지 마세요.",
+            "Korean"
+        ));
+        assert!(has_korean_grammar_or_register_defect(
+            "CAR-T cells — also called receptors — target antigens.",
+            "CAR-T 세포 – 수용체라고도 불리며 –는 항원을 표적으로 삼는다.",
+            "Korean"
+        ));
+
+        let pre_dash = preprocess_source_text(
+            "T cells —also known as receptors—are engineered proteins.",
+            "Korean",
+            "auto",
+        );
+        assert_eq!(
+            pre_dash,
+            "T cells — also known as receptors — are engineered proteins."
+        );
+
+        let mut quoted_narration = "이 개념은 “에이전트”라고 해요. 그는 “잘 있어요.”라고 했다.".to_string();
+        normalize_korean_narration_endings(&mut quoted_narration);
+        assert_eq!(
+            quoted_narration,
+            "이 개념은 “에이전트”라고 한다. 그는 “잘 있어요.”라고 했다."
+        );
+    }
+
+    #[test]
+    fn wave5_systemic_precision_guards_work() {
+        let mut jo = "인공 신경망은 쉽게 말해 학습 기능을 갖는 것이죠. 항상 그렇죠.".to_string();
+        normalize_korean_narration_endings(&mut jo);
+        assert_eq!(
+            jo,
+            "인공 신경망은 쉽게 말해 학습 기능을 갖는 것이다. 항상 그렇죠."
+        );
+
+        assert!(has_unexpected_script_glitch(
+            "日本国憲法（旧字体: 日本國憲法）",
+            "일본국헌법(日本國憲法, 旧체: 日本國憲法)",
+            "Korean"
+        ));
+        assert!(!has_unexpected_script_glitch(
+            "日本国憲法（旧字体: 日本國憲法）",
+            "일본국헌법(日本國憲法, 구자체: 日本國憲法)",
+            "Korean"
+        ));
+
+        let stray_fixed = postprocess_translation_output(
+            "The right entitles a person to delete data.",
+            "Korean",
+            "literal",
+            "”잊힐 권리는 개인이 데이터를 삭제할 수 있게 한다.".to_string(),
+        );
+        assert_eq!(
+            stray_fixed,
+            "잊힐 권리는 개인이 데이터를 삭제할 수 있게 한다."
+        );
+
+        assert!(has_korean_grammar_or_register_defect(
+            "Individuals want to \"determine their life\".",
+            "개인들은 \"자신의 삶을 결정하고자 한다.",
+            "Korean"
+        ));
+        assert!(!has_korean_grammar_or_register_defect(
+            "Individuals want to \"determine their life\".",
+            "개인들은 “자신의 삶을 결정”하고자 한다.",
+            "Korean"
+        ));
+
+        let bullet_prompt = format_single_prompt(
+            "- openssl: remove the common name fallback",
+            "한국어",
+            "auto",
+            &[],
+            &[],
+        );
+        assert!(bullet_prompt.contains("concise technical changelog note"));
+
+        let clean_first_conf = ConfidenceSummary {
+            avg_logprob: -0.098,
+            min_win4_logprob: -0.60,
+            token_count: 80,
+        };
+        let slightly_higher_halluc_conf = ConfidenceSummary {
+            avg_logprob: -0.088,
+            min_win4_logprob: -0.50,
+            token_count: 80,
+        };
+        let clean_rep = evaluate_translation_quality(
+            "Rust achieves memory safety without garbage collection.",
+            "Rust는 가버지 컬렉션 없이 메모리 안전성을 달성한다.",
+            "Korean",
+            "auto",
+        );
+        assert!(!should_prefer_retry_candidate_with_report(
+            "Rust achieves memory safety without garbage collection.",
+            "Korean",
+            "auto",
+            "Rust는 가버지 컬렉션 없이 메모리 안전성을 달성한다.",
+            clean_first_conf,
+            clean_rep,
+            "Rust는 버거 컬렉션 없이 메모리 안전성을 달성한다.",
+            slightly_higher_halluc_conf,
+            true,
+        ));
+    }
+
+    #[test]
+    fn wave6_systemic_refinements_work() {
+        assert_eq!(
+            preprocess_source_text(
+                "日本銀行（にっぽんぎんこう、英: Bank of Japan）は",
+                "Korean",
+                "polished",
+            ),
+            "日本銀行（英: Bank of Japan）は"
+        );
+        assert_eq!(
+            preprocess_source_text("新宿駅（しんじゅくえき）は", "Korean", "auto"),
+            "新宿駅は"
+        );
+        assert_eq!(
+            preprocess_source_text(
+                "『銀河鉄道の夜』（銀河鐵道の夜、ぎんがてつどうのよる）は",
+                "Korean",
+                "novel",
+            ),
+            "『銀河鉄道の夜』（銀河鐵道の夜）は"
+        );
+        assert_eq!(
+            preprocess_source_text("Rust（ラスト）は", "Korean", "auto"),
+            "Rust（ラスト）は"
+        );
+
+        let mut adj = "더 깊은 신경망은 훈련하기가 더 어렵습니다. 매우 자연스럽습니다. 크기가 큽니다.".to_string();
+        normalize_korean_narration_endings(&mut adj);
+        assert_eq!(
+            adj,
+            "더 깊은 신경망은 훈련하기가 더 어렵다. 매우 자연스럽다. 크기가 크다."
+        );
+
+        let bullet_out = postprocess_translation_output(
+            "- fs: add `File::set_times` ([#8504])",
+            "Korean",
+            "auto",
+            "- fs: `File::set_times`를 추가하세요. ([#8504])".to_string(),
+        );
+        assert_eq!(
+            bullet_out,
+            "- fs: `File::set_times`를 추가한다. ([#8504])"
+        );
+
+        let user_instr = postprocess_translation_output(
+            "- Please verify your settings carefully.",
+            "Korean",
+            "auto",
+            "- 설정을 주의 깊게 확인하세요.".to_string(),
+        );
+        assert_eq!(user_instr, "- 설정을 주의 깊게 확인하세요.");
+    }
+
+    #[test]
+    fn wave7_full_audit_systemic_precision_guards_work() {
+        assert!(has_untranslated_prose_residue(
+            "In cryptography, a zero-knowledge proof is a protocol.",
+            "암호학에서, zero-knowledge proof란 프로토콜이다.",
+            "Korean",
+        ));
+        assert!(!has_untranslated_prose_residue(
+            "TSMC pioneered the pure-play foundry business model.",
+            "TSMC는 ‘pure-play foundry’ 모델을 도입했다.",
+            "Korean",
+        ));
+        assert!(!has_untranslated_prose_residue(
+            "Artificial intelligence (AI) studies computer intelligence.",
+            "인공지능(영어: artificial intelligence)은 분야다.",
+            "Korean",
+        ));
+
+        assert_eq!(
+            preprocess_source_text(
+                "『坊つちやん』（新仮名: 坊っちゃん、ぼっちゃん）は、夏目漱石の小説。",
+                "Korean",
+                "novel",
+            ),
+            "『坊っちゃん』は、夏目漱石の小説。"
+        );
+        assert_eq!(
+            preprocess_source_text("Rust（ラスト）は", "Korean", "auto"),
+            "Rust（ラスト）は"
+        );
+
+        assert_eq!(
+            preprocess_source_text(
+                "- runtime: add `Builder::max_io_events_per_busy_tick` ([#8410])",
+                "Korean",
+                "auto",
+            ),
+            "add `Builder::max_io_events_per_busy_tick` ([#8410])"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- runtime: add `Builder::max_io_events_per_busy_tick` ([#8410])",
+                "Korean",
+                "auto",
+                "`Builder::max_io_events_per_busy_tick`를 추가한다. ([#8410])".to_string(),
+            ),
+            "- runtime: `Builder::max_io_events_per_busy_tick`를 추가한다. ([#8410])"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- net: implement `Default` for `named_pipe::{ClientOptions, ServerOptions}` ([#8378])",
+                "Korean",
+                "auto",
+                "`named_pipe::{ClientOptions, ServerOptions}`에 `Default`를 구현하기 ([#8378])"
+                    .to_string(),
+            ),
+            "- net: `named_pipe::{ClientOptions, ServerOptions}`에 `Default`를 구현한다 ([#8378])"
+        );
+
+        let mut copula_and_verb =
+            "또한 가장 많은 우주선이기도 한다. 하지만 작아 보이기도 한다.".to_string();
+        normalize_korean_narration_endings(&mut copula_and_verb);
+        assert_eq!(
+            copula_and_verb,
+            "또한 가장 많은 우주선이기도 하다. 하지만 작아 보이기도 한다."
+        );
+
+        let appos = postprocess_translation_output(
+            "The Haber process, also called the Haber-Bosch process, is the main method.",
+            "Korean",
+            "natural",
+            "하버-보쉬 공정, 즉 하버-보쉬 공정은 암모니아를 생산한다.".to_string(),
+        );
+        assert_eq!(appos, "하버-보쉬 공정은 암모니아를 생산한다.");
+
+        let dict_verb = postprocess_translation_output(
+            "The spelling NIPPON GINKO is also used.",
+            "Korean",
+            "polished",
+            "일본어 발음을 표기한 ‘NIPPON GINKO’라고도 쓰다.".to_string(),
+        );
+        assert_eq!(
+            dict_verb,
+            "일본어 발음을 표기한 ‘NIPPON GINKO’라고도 쓰인다."
+        );
+
+        let passive_imnida = postprocess_translation_output(
+            "It is an advantageous location and is seen from afar, and is also written as NIPPON GINKO.",
+            "Korean",
+            "polished",
+            "유리한 위치입니다. 멀리 보입니다. ‘NIPPON GINKO’라고도 쓰입니다.".to_string(),
+        );
+        assert_eq!(
+            passive_imnida,
+            "유리한 위치다. 멀리 보인다. ‘NIPPON GINKO’라고도 쓰인다."
+        );
+    }
+
+    #[test]
+    fn wave7_mega_technical_guards_work() {
+        // 1. Japanese & Traditional Chinese prompt/topic headers must be stripped & detected.
+        assert_eq!(
+            clean_hy_mt2_output("[背景情報]\nトピック：Redis – システム参考情報\nRedisはインメモリデータベースです。"),
+            "Redisはインメモリデータベースです。"
+        );
+        assert!(looks_like_prompt_echo("Redis is fast.", "[背景情報]\nトピック：Redis\nRedisは速いです。"));
+        assert!(looks_like_prompt_echo("Policy note", "[背景資訊]\n主題：隱私政策\n本政策說明..."));
+
+        // 2. Markdown links inside parens avoid double parens `((...))`.
+        assert_eq!(
+            unwrap_markdown_links_for_translation(
+                "- fix: resolve bug ([#15635](https://github.com/astral-sh/ruff/pull/15635))"
+            ),
+            "- fix: resolve bug (#15635: https://github.com/astral-sh/ruff/pull/15635)"
+        );
+
+        // 3. Mixed Hangul+Latin glitches (`메르크le`, `dot파일`) & untranslated short bullet lines (`bundle ViteTask client`).
+        assert!(has_unexpected_script_glitch(
+            "Merkle tree hashing",
+            "메르크le 트리 해싱",
+            "Korean"
+        ));
+        assert!(has_unexpected_script_glitch(
+            "Do not store API tokens in dotfiles.",
+            "dot파일에 API 토큰을 저장하지 마세요.",
+            "Korean"
+        ));
+        assert!(!has_unexpected_script_glitch(
+            "Please run git before push.",
+            "푸시 전에 git을 실행해 주세요.",
+            "Korean"
+        ));
+        assert!(has_untranslated_prose_residue(
+            "* bundle ViteTask client (#22604)",
+            "* bundle ViteTask client (#22604)",
+            "Korean"
+        ));
+
+        // 4. Changelog URLs must not hide trailing polite/formal endings, and 1-syllable `-하기` (`피하기`, `통합하기`) normalizes.
+        assert!(has_korean_grammar_or_register_defect(
+            "- fix: catch errors in await block ([#19028](https://github.com/sveltejs/svelte/pull/19028))",
+            "- fix: await 블록에서 오류를 잡습니다 (#19028 (https://github.com/sveltejs/svelte/pull/19028))",
+            "Korean"
+        ));
+        assert!(has_korean_grammar_or_register_defect_with_style(
+            "- Configuration files are loaded at startup.",
+            "- 설정 파일은 시작 시 로드된다.",
+            "Korean",
+            "ui_polite"
+        ));
+        assert_eq!(
+            postprocess_translation_output(
+                "- Configuration files are loaded at startup.",
+                "Korean",
+                "ui_polite",
+                "- 설정 파일은 시작 시 로드된다.".to_string(),
+            ),
+            "- 설정 파일은 시작 시 로드됩니다."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- [pylint] Avoid false positive ([#30466](https://github.com/astral-sh/ruff/pull/30466))",
+                "Korean",
+                "auto",
+                "- [pylint] 잘못된 결과를 피하기 (#30466: https://github.com/astral-sh/ruff/pull/30466)".to_string(),
+            ),
+            "- [pylint] 잘못된 결과를 피한다 (#30466: https://github.com/astral-sh/ruff/pull/30466)"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- Unify hot reload (@sophiebits [#36962](https://github.com/react/react/pull/36962))",
+                "Korean",
+                "auto",
+                "- 핫 리로드 통합하기 (@sophiebits #36962: https://github.com/react/react/pull/36962)".to_string(),
+            ),
+            "- 핫 리로드 통합한다 (@sophiebits #36962: https://github.com/react/react/pull/36962)"
+        );
+
+        // 5. Identifier/digit postpositions (`(AV1)는` -> `(AV1)은`, `DDR5은` -> `DDR5는`).
+        assert_eq!(
+            postprocess_translation_output(
+                "AOMedia Video 1 (AV1) is a coding format.",
+                "Korean",
+                "auto",
+                "AOMedia Video 1(AV1)는 코딩 형식이다.".to_string(),
+            ),
+            "AOMedia Video 1(AV1)은 코딩 형식이다."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "DDR5 improves bandwidth.",
+                "Korean",
+                "auto",
+                "DDR5은 대역폭을 높인다.".to_string(),
+            ),
+            "DDR5는 대역폭을 높인다."
+        );
+    }
+
+    #[test]
+    fn wave8_mega_web_ui_and_prose_guards_work() {
+        // 1. Unbracketed Chinese/Korean background header leak cleanup & echo detection
+        assert_eq!(
+            clean_hy_mt2_output("背景信息：主题为太阳能发电。\n太阳能发电是将阳光转化为电能的过程。"),
+            "太阳能发电是将阳光转化为电能的过程。"
+        );
+        assert!(looks_like_prompt_echo("Solar power converts sunlight.", "背景信息：主题为太阳能发电。\n太阳能发电..."));
+
+        // 2. Japanese katakana middle dot `・` bullets split cleanly, normalize to `·`, and avoid false KANA_IN_KO
+        let ja_list = "・アップデートの完了まで電源を切らないでください。\n・設定は同期されます。";
+        assert!(segment_needs_line_split(ja_list));
+        assert_eq!(
+            postprocess_translation_output(
+                "・アップデートの完了まで電源を切らないでください。",
+                "Korean",
+                "ui_polite",
+                "・업데이트 완료까지 전원을 끄지 마세요.".to_string(),
+            ),
+            "· 업데이트 완료까지 전원을 끄지 마세요."
+        );
+        assert!(!has_unexpected_script_glitch("5つ星中4.7・更新", "5성 중 4.7점·업데이트됨", "Korean"));
+
+        // 3. Unconditional Hangul+lowercase ASCII glitch catch (`오픈wheel` even when `wheel` is in source)
+        assert!(has_unexpected_script_glitch(
+            "Formula One racing for open-wheel cars.",
+            "포뮬러 원은 오픈wheel 레이싱카 대회다.",
+            "Korean"
+        ));
+
+        // 4. Short Web UI/CTA register harmonization (`-다` + `-세요` -> consistent polite `-습니다` + `-세요`)
+        assert_eq!(
+            postprocess_translation_output(
+                "Only 3 left in stock — Add to Cart or Save for Later.",
+                "Korean",
+                "auto",
+                "재고가 3개 남았다 — 장바구니에 추가하거나 나중에 저장하세요.".to_string(),
+            ),
+            "재고가 3개 남았습니다 — 장바구니에 추가하거나 나중에 저장하세요."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "Hi! We're excited you're contributing to Vite! Before submitting, please read this guide.",
+                "Korean",
+                "natural",
+                "안녕하세요! Vite에 기여하고자 하는 마음이 정말 기쁘다. 제출 전에 다음 가이드를 읽어보세요.".to_string(),
+            ),
+            "안녕하세요! Vite에 기여하고자 하는 마음이 정말 기쁩니다. 제출 전에 다음 가이드를 읽어보세요."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "No matching results found. Try fewer filters or check your spelling.",
+                "Korean",
+                "auto",
+                "검색 결과를 찾을 수 없습니다. 필터를 줄이거나 철자를 확인해 보세요.".to_string(),
+            ),
+            "검색 결과를 찾을 수 없습니다. 필터를 줄이거나 철자를 확인해 보세요."
+        );
+        assert!(!has_korean_grammar_or_register_defect_with_style(
+            "No matching results found. Try fewer filters or check your spelling.",
+            "검색 결과를 찾을 수 없습니다. 필터를 줄이거나 철자를 확인해 보세요.",
+            "Korean",
+            "auto"
+        ));
+
+        // 5. Inverted rating scale (`4.8 out of 5 stars` -> `5점 만점에 4.8점`) & adjective stem `불균형한다`
+        assert_eq!(
+            postprocess_translation_output(
+                "4.8 out of 5 stars based on 1,420 reviews",
+                "Korean",
+                "auto",
+                "4.8점 만점에 5점, 1,420건의 리뷰 기준".to_string(),
+            ),
+            "5점 만점에 4.8점, 1,420건의 리뷰 기준"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "Population distribution is uneven.",
+                "Korean",
+                "natural",
+                "인구 분포가 불균형한다.".to_string(),
+            ),
+            "인구 분포가 불균형하다."
+        );
+
+        // 6. Redundant `(English: ...)` removal in KO->EN while keeping `(DB)`
+        assert_eq!(
+            postprocess_translation_output(
+                "경복궁(景福宮, 영어: Gyeongbokgung Palace)은 조선 왕조의 법궁이다.",
+                "English",
+                "natural",
+                "Gyeongbokgung Palace (English: Gyeongbokgung Palace) is the main royal palace.".to_string(),
+            ),
+            "Gyeongbokgung Palace is the main royal palace."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "데이터베이스(영어: database, DB)는 집합이다.",
+                "English",
+                "natural",
+                "A database (English: database, DB) is a collection.".to_string(),
+            ),
+            "A database (DB) is a collection."
+        );
+
+        // 7. Wave 7 residual changelog `피하기 (`PLR1733`) (#30466)` & `잡습니다 (#19028)` normalization
+        assert_eq!(
+            postprocess_translation_output(
+                "- [`pylint`] Avoid false positive (`PLR1733`) ([#30466](https://github.com/astral-sh/ruff/pull/30466))",
+                "Korean",
+                "auto",
+                "- [`pylint`] 잘못된 결과를 피하기 (`PLR1733`) (#30466: https://github.com/astral-sh/ruff/pull/30466)".to_string(),
+            ),
+            "- [`pylint`] 잘못된 결과를 피한다 (`PLR1733`) (#30466: https://github.com/astral-sh/ruff/pull/30466)"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- fix: catch errors ([#19028](https://github.com/sveltejs/svelte/pull/19028))",
+                "Korean",
+                "auto",
+                "- fix: 오류를 잡습니다 (#19028: https://github.com/sveltejs/svelte/pull/19028)".to_string(),
+            ),
+            "- fix: 오류를 잡는다 (#19028: https://github.com/sveltejs/svelte/pull/19028)"
+        );
+    }
+
+    #[test]
+    fn wave9_mega_academic_legal_guards_work() {
+        assert!(has_unexpected_script_glitch(
+            "Atomic nucleus splits into two nuclei.",
+            "핵원자로 나\u{FFFD}는 현상을 말한다.",
+            "Korean"
+        ));
+
+        assert_eq!(
+            preprocess_source_text(
+                "Catalysis (, kə-TAL-iss-iss) speeds up reactions via a catalyst ( KAT-əl-ist).",
+                "Korean",
+                "auto"
+            ),
+            "Catalysis speeds up reactions via a catalyst."
+        );
+        assert_eq!(
+            preprocess_source_text(
+                "Keynesian economics ( KAYN-zee-ən; sometimes Keynesianism) studies demand.",
+                "Korean",
+                "natural"
+            ),
+            "Keynesian economics (sometimes Keynesianism) studies demand."
+        );
+        assert_eq!(
+            preprocess_source_text(
+                "The Odyssey (, ODD-iss-ee; Ancient Greek: Ὀδύσσεια) is an epic.",
+                "Japanese",
+                "novel"
+            ),
+            "The Odyssey (Ancient Greek: Ὀδύσσεια) is an epic."
+        );
+
+        let mit_caps = "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO MERCHANTABILITY.";
+        let mit_norm = preprocess_source_text(mit_caps, "Korean", "literal");
+        assert!(mit_norm.starts_with("The software is provided"));
+        assert!(!mit_norm.contains("WARRANTY OF ANY KIND"));
+
+        assert_eq!(
+            postprocess_translation_output(
+                "Each Contributor hereby grants You a license.",
+                "Korean",
+                "literal",
+                "각 기여자는 본으로 당신에게 라이선스를 부여한다.".to_string(),
+            ),
+            "각 기여자는 이로써 당신에게 라이선스를 부여한다."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "Learning from text leverages supervision.",
+                "Korean",
+                "auto",
+                "원시 텍스트로부터의 학습은 지시 정보을 활용할 수 있다.".to_string(),
+            ),
+            "원시 텍스트로부터의 학습은 지시 정보를 활용할 수 있다."
+        );
+    }
+
+    #[test]
+    fn wave10_mega_literature_adversarial_guards_work() {
+        assert_eq!(
+            normalize_target_language_for_hy_mt2("Chinese (Traditional)"),
+            "Traditional Chinese"
+        );
+        assert_eq!(
+            normalize_target_language_for_hy_mt2("Traditional Chinese"),
+            "Traditional Chinese"
+        );
+        assert_eq!(
+            normalize_target_language_for_hy_mt2("Chinese (Simplified)"),
+            "Chinese"
+        );
+
+        let na = "나".as_bytes();
+        let neun = "는".as_bytes();
+        assert!(!piece_produces_utf8_error(&[], na));
+        assert!(piece_produces_utf8_error(&[], &[0x80]));
+        assert!(!piece_produces_utf8_error(&[], &[0xEB]));
+        assert!(piece_produces_utf8_error(&[0xEB], neun));
+        let mut pending = Vec::new();
+        update_pending_utf8(&mut pending, &[0xEB]);
+        assert_eq!(pending, vec![0xEB]);
+        update_pending_utf8(&mut pending, &[0x82, 0x98]);
+        assert!(pending.is_empty());
+
+        let dracula = postprocess_translation_output(
+            "The dinner was good. (Mem., get recipe for Mina.)",
+            "Korean",
+            "novel",
+            "저녁 식사는 레드페퍼를 넣어서 요리된 것이었어요. (기록: 미나의 레시피를 얻고 싶어요.)"
+                .to_string(),
+        );
+        assert_eq!(
+            dracula,
+            "저녁 식사는 레드페퍼를 넣어서 요리된 것이었다. (기록: 미나의 레시피를 얻고 싶다.)"
+        );
+
+        let kokoro = postprocess_translation_output(
+            "It felt natural to want to call him Sensei.",
+            "Korean",
+            "novel",
+            "저에게는 그게 더 자연스러기 때문이다. 바로 “선생님”이라고 말하고 싶습니다."
+                .to_string(),
+        );
+        assert_eq!(
+            kokoro,
+            "저에게는 그게 더 자연스럽기 때문이다. 바로 “선생님”이라고 말하고 싶다."
+        );
+
+        let noh_particles = postprocess_translation_output(
+            "Performers are divided into roles such as shite and waki.",
+            "Korean",
+            "natural",
+            "출연자들은 시테, 와키 등의 역할으로 나뉘며 부스러기만 남았다.".to_string(),
+        );
+        assert_eq!(
+            noh_particles,
+            "출연자들은 시테, 와키 등의 역할로 나뉘며 부스러기만 남았다."
+        );
+
+        let outer_quote_prose = postprocess_translation_output(
+            "Call me Ishmael. Some years ago, having little money, I thought I would sail about. It is a way I have.",
+            "Korean",
+            "novel",
+            "“이스마엘이라고 불러주세요. 몇 년 전에는 중요하지 않아요. 돈도 없었어요. 그렇게 생각했죠. 이건 방법이에요.”"
+                .to_string(),
+        );
+        assert_eq!(
+            outer_quote_prose,
+            "이스마엘이라고 불러 달라. 몇 년 전에는 중요하지 않다. 돈도 없었다. 그렇게 생각했다. 이건 방법이다."
+        );
+
+        let ukiyoe_ja = postprocess_translation_output(
+            "Ukiyo-e (Japanese: 浮世絵) is a genre of Japanese art.",
+            "Japanese",
+            "natural",
+            "浮世絵（日本語：浮世絵）は、日本の芸術の一種です。".to_string(),
+        );
+        assert_eq!(ukiyoe_ja, "浮世絵は、日本の芸術の一種です。");
+
+        // Wave 7 residual changelog `~지 마세요` -> `~지 않는다` (while preserving non-changelog prohibitions)
+        assert_eq!(
+            postprocess_translation_output(
+                "- fix: don't keep a stale value ([#19426](https://github.com/sveltejs/svelte/pull/19426))",
+                "Korean",
+                "auto",
+                "- 오래된 값을 유지하지 마세요 (#19426)".to_string(),
+            ),
+            "- fix: 오래된 값을 유지하지 않는다 (#19426)"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "Please don't close the window.",
+                "Korean",
+                "ui_polite",
+                "창을 닫지 마세요.".to_string(),
+            ),
+            "창을 닫지 마세요."
+        );
+        assert!(output_tail_forms_ko_latin_hybrid("일반적으로 메르크", "le"));
+        assert!(!output_tail_forms_ko_latin_hybrid("일반적으로 `node", "js`"));
+    }
+
+    #[test]
+    fn wave11_to_14_systemic_precision_guards_work() {
+        // 1. Source arrows `→` / `->` preserved when source contains arrows, while genuine history echoes are still stripped.
+        assert_eq!(
+            clean_hy_mt2_output_for_source(
+                "Where: `POST /admin/edit/{id}` → body field",
+                "위치: `POST /admin/edit/{id}` → 본문 필드"
+            ),
+            "위치: `POST /admin/edit/{id}` → 본문 필드"
+        );
+        assert_eq!(
+            clean_hy_mt2_output_for_source(
+                "Overall reaction 6 CO₂ + 6 H₂O → C₆H₁₂O₆ + 6 O₂.",
+                "전체 반응은 6 CO₂ + 6 H₂O → C₆H₁₂O₆ + 6 O₂이다."
+            ),
+            "전체 반응은 6 CO₂ + 6 H₂O → C₆H₁₂O₆ + 6 O₂이다."
+        );
+        assert_eq!(
+            clean_hy_mt2_output_for_source(
+                "Hello world.",
+                "[배경 정보]\nfoo -> bar\n안녕하세요 세계."
+            ),
+            "안녕하세요 세계."
+        );
+        // Dynamic meta-header `[...에 대한 설명]` stripped when body remains.
+        assert_eq!(
+            clean_hy_mt2_output_for_source(
+                "eBPF runs in the kernel.",
+                "[eBPF에 대한 설명]\neBPF는 커널에서 실행된다."
+            ),
+            "eBPF는 커널에서 실행된다."
+        );
+
+        // 2. Bold changelog scopes and `- ` list bullet re-attachment (`W11[03]`).
+        assert_eq!(
+            preprocess_source_text("- **compiler-sfc:** honour user `onWarn`", "Korean", "auto"),
+            "honour user `onWarn`"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- **compiler-sfc:** honour user `onWarn`",
+                "Korean",
+                "auto",
+                "사용자 `onWarn`을 지원한다".to_string(),
+            ),
+            "- **compiler-sfc:** 사용자 `onWarn`을 지원한다"
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- **compiler-dom:** plain item",
+                "Korean",
+                "auto",
+                "**일반 항목**을 처리한다".to_string(),
+            ),
+            "- **compiler-dom:** **일반 항목**을 처리한다"
+        );
+
+        // 3. Backticked code copula `입니다` -> `이다` (`W11[13]`), inline citations before periods (`W11[20]`, `W13[09]`),
+        //    changelog `-하기 (GH-119173).` (`W11[06]`), unambiguous verb lemmas (`W11[09]`, `W11[15]`), & honorific stack (`W14[01]`).
+        assert_eq!(
+            postprocess_translation_output(
+                "The components are `Measurement` and `Meter`.",
+                "Korean",
+                "natural",
+                "주요 구성 요소는 `Measurement`와 `Meter`입니다.".to_string(),
+            ),
+            "주요 구성 요소는 `Measurement`와 `Meter`이다."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "It emerged as a solution [DoubleRatchet]. Recent trials showed high efficiency [1][2].",
+                "Korean",
+                "literal",
+                "해결책으로 등장했습니다[DoubleRatchet]. 최근 시험은 높은 효율성을 보였습니다[1][2]."
+                    .to_string(),
+            ),
+            "해결책으로 등장했다[DoubleRatchet]. 최근 시험은 높은 효율성을 보였다[1][2]."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "- Fix `TileSet` preview icons in paint mode (GH-119173).",
+                "Korean",
+                "natural",
+                "- 페인팅 모드에서 `TileSet` 미리보기 아이콘을 수정하기 (GH-119173).".to_string(),
+            ),
+            "- 페인팅 모드에서 `TileSet` 미리보기 아이콘을 수정한다 (GH-119173)."
+        );
+        let lemma_out = postprocess_translation_output(
+            "It accepts `.htaccess` files. Batching writes reduces latency.",
+            "Korean",
+            "auto",
+            "이 기능은 `.htaccess` 파일을 받아들이다. 지연 시간을 줄이다. 이것은 첫 줄이다."
+                .to_string(),
+        );
+        assert_eq!(
+            lemma_out,
+            "이 기능은 `.htaccess` 파일을 받아들인다. 지연 시간을 줄인다. 이것은 첫 줄이다."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "\"My dear Mr. Bennet,\" she said.",
+                "Korean",
+                "novel",
+                "“친애하는 벤넷 씨님,” 그녀가 말했다.".to_string(),
+            ),
+            "“친애하는 벤넷 씨,” 그녀가 말했다."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "It felt as though a ghost were inside.",
+                "Korean",
+                "novel",
+                "마치 생각 속에 귀신이 있는 것처럼요.".to_string(),
+            ),
+            "마치 생각 속에 귀신이 있는 것처럼 말이다."
+        );
+
+        // 4. Tech/OS/Acronym Korean particles (`PostgreSQL는`->`은`, `macOS과`->`와`).
+        assert_eq!(
+            postprocess_translation_output(
+                "PostgreSQL and macOS run reliably.",
+                "Korean",
+                "auto",
+                "PostgreSQL는 macOS과 함께 안정적으로 동작한다.".to_string(),
+            ),
+            "PostgreSQL은 macOS와 함께 안정적으로 동작한다."
+        );
+
+        // 5. Multi-sentence UI polite consistency (`W12[06]`, `W12[26]`, `W12[28]`) & ALL-CAPS acronym (`W12[15]`).
+        assert_eq!(
+            postprocess_translation_output(
+                "Are you sure you want to delete this field? This action cannot be undone.",
+                "Korean",
+                "auto",
+                "이 필드를 삭제하시겠습니까? 이 작업은 되돌릴 수 없다.".to_string(),
+            ),
+            "이 필드를 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다."
+        );
+        assert_eq!(
+            postprocess_translation_output(
+                "A new sign-in was detected.\nPlease do not share your code.\nReset recovery keys if needed.",
+                "Korean",
+                "auto",
+                "새 로그인이 감지되었다.\n코드를 공유하지 마세요.\n필요시 복구 키를 재설정하세요.".to_string(),
+            ),
+            "새 로그인이 감지되었습니다.\n코드를 공유하지 마세요.\n필요시 복구 키를 재설정하세요."
+        );
+        let norm_psf = normalize_all_caps_legal_prose(
+            "5. PSF SHALL NOT BE LIABLE TO LICENSEE OR ANY OTHER USERS OF THIS SOFTWARE FOR ANY DAMAGES OR LOSS, EVEN IF ADVISED OF THE POSSIBILITY THEREOF.",
+        );
+        assert!(norm_psf.starts_with("5. PSF shall not be liable"), "{norm_psf}");
+
+        // 6. Repetition, bare multi-char Hanzi outside parens in KO, Hangul in EN, and synthetic DNT recovery.
+        assert!(has_repetition_or_truncation(
+            "\"One.\" I answered. \"Two.\"",
+            "“하나.” 내가 말했다.\n“둘!” 내가 대답했다.\n“둘!” 내가 대답했다.",
+            "Korean"
+        ));
+        assert!(has_unexpected_script_glitch(
+            "《聊齋誌異》是小說。",
+            "《聊齋志異》는 소설이다.",
+            "Korean"
+        ));
+        assert!(!has_unexpected_script_glitch(
+            "훈민정음(訓民正音)은 문자다.",
+            "요재지이(聊齋志異)는 소설이다.",
+            "Korean"
+        ));
+        assert!(has_unexpected_script_glitch(
+            "이순신(1545년~1598년)",
+            "Yi Sun-sin (1545년 - 1598년)",
+            "English"
+        ));
+        let mut dnt_out = "《엘든 링》은 `프로스프로덕션`이 개발한 게임이다.".to_string();
+        apply_glossary_post_enforce(
+            "Elden Ring is a game developed by FromSoftware.",
+            &mut dnt_out,
+            &[crate::ai::GlossaryRule {
+                source: "FromSoftware".into(),
+                aliases: vec![],
+                translation: "FromSoftware".into(),
+                alternatives: String::new(),
+                do_not_translate: true,
+                reading: String::new(),
+            }],
+        );
+        assert_eq!(dnt_out, "《엘든 링》은 FromSoftware가 개발한 게임이다.");
+
+        // 7. Fix A (multi-line UI polite alignment), Fix B (history echo detection), Fix C (CLI synopsis passthrough).
+        let email_line1 = postprocess_translation_output(
+            "A new sign-in to your cloud workspace was detected from Seoul, KR at 14:22 UTC.",
+            "Korean",
+            "ui_polite",
+            "14:22 UTC에 서울, KR에서 클라우드 작업 공간에 새로운 로그인이 감지되었다.".to_string(),
+        );
+        assert_eq!(
+            email_line1,
+            "14:22 UTC에 서울, KR에서 클라우드 작업 공간에 새로운 로그인이 감지되었습니다."
+        );
+        let baggage_line1 = postprocess_translation_output(
+            "1. Online check-in opens 24 hours before scheduled departure and closes 60 minutes prior to boarding.",
+            "Korean",
+            "ui_polite",
+            "1. 온라인 체크인은 예정된 출발 24시간 전에 시작되며, 탑승 60분 전에 종료된다.".to_string(),
+        );
+        assert_eq!(
+            baggage_line1,
+            "1. 온라인 체크인은 예정된 출발 24시간 전에 시작되며, 탑승 60분 전에 종료됩니다."
+        );
+
+        let hist = vec![
+            ContextPair {
+                source: "\"Wedlock suits you,\" he remarked. \"I think, Watson, that you have put on seven and a half pounds since I saw you.\"".into(),
+                translation: Some("“웨들록이 당신에게 잘 맞는 것 같아요,” 그가 말했다. “워센트, 내가 당신을 본 이후로 당신의 몸무게가 7.5파운드나 늘었다고 생각해요.”".into()),
+            },
+            ContextPair {
+                source: "\"Seven!\" I answered.".into(),
+                translation: Some("“7!” 내가 대답했다.".into()),
+            },
+        ];
+        assert!(has_history_echo_in_translation(
+            "\"Indeed, I should have thought a little more. Just a trifle more, I fancy, Watson.\"",
+            "“정말이지, 좀 더 생각해봤어야 했는데. 워센트, 내가 당신을 본 이후로 당신의 몸무게가 7.5파운드나 늘었다고 생각해요.”\n“7!” 내가 대답했다.",
+            &hist,
+        ));
+        assert!(!has_history_echo_in_translation(
+            "\"Indeed, I should have thought a little more. Just a trifle more, I fancy, Watson.\"",
+            "“정말이지, 조금 더 늘었을 거라 생각했는데. 조금 더 말일세, 왓슨.”",
+            &hist,
+        ));
+        assert!(!has_history_echo_in_translation(
+            "\"Seven!\" I answered.",
+            "“7!” 내가 대답했다.",
+            &hist,
+        ));
+
+        let cli_syn = "SYNOPSIS -------- [synopsis] git worktree add [-f] [--detach] [--checkout] [--lock [--reason <string>]] [--orphan] [(-b | -B) <new-branch>] <path> [<commit-ish>] git worktree list [-v | --porcelain [-z]] git worktree lock [--reason <string>] <worktree>";
+        assert_eq!(
+            non_translatable_shortcut(cli_syn).as_deref(),
+            Some(cli_syn)
+        );
+        assert!(non_translatable_shortcut(
+            "Use git worktree add [-f] [--detach] <path> to create a new working tree, or run git worktree prune [-n] [-v] [--expire <expire>] to clean up."
+        ).is_none());
     }
 }

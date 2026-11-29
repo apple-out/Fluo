@@ -120,6 +120,17 @@
   let manualTranslateCancel = false;
   let inlineMode = $state(false);
   let progress = $state({ done: 0, total: 0 });
+  type TabTranslationState = {
+    url: string;
+    article: Article | null;
+    translations: Record<string, SegmentResult>;
+    errors: Record<string, string>;
+    progress: { done: number; total: number };
+    inlineMode: boolean;
+    bilingualAll: boolean;
+    needsReapplyAfterWake?: boolean;
+  };
+  const tabTranslationStates = new Map<string, TabTranslationState>();
   let status = $state<Status | null>(null);
   let overlayKind = $state<OverlayKind | null>(initialOverlay);
   let overlayAnchor = $state<OverlayAnchor | null>(initialAnchor);
@@ -424,11 +435,19 @@
   }
 
   function applyBrowser(next: BrowserState) {
-    const previousUrl = browser.tabs.find((item) => item.id === browser.activeTab)?.url;
+    const previousTabId = browser.activeTab;
+    const previousTab = previousTabId
+      ? browser.tabs.find((item) => item.id === previousTabId)
+      : undefined;
+    const previousUrl = previousTab?.url;
     const nextTab = next.tabs.find((item) => item.id === next.activeTab);
-    const tabOrUrlChanged =
-      Boolean(browser.activeTab) &&
-      (next.activeTab !== browser.activeTab || (nextTab?.url && previousUrl !== nextTab.url));
+    const tabSwitched = Boolean(previousTabId) && next.activeTab !== previousTabId;
+    const sameTabUrlChanged =
+      Boolean(previousTabId) &&
+      next.activeTab === previousTabId &&
+      Boolean(previousUrl && nextTab?.url && previousUrl !== nextTab.url);
+    const tabOrUrlChanged = tabSwitched || sameTabUrlChanged;
+
     if (tabOrUrlChanged) {
       autoTranslatePrompt = null;
       if (ttsActive) {
@@ -436,31 +455,83 @@
         ttsProgress = { index: 0, total: 0 };
       }
     }
-    if (
-      inlineMode &&
-      browser.activeTab &&
-      previousUrl &&
-      tabOrUrlChanged
-    ) {
-      const previousTabId = browser.activeTab;
-      const previousPageUrl = article?.url ?? previousUrl;
+
+    const openTabIds = new Set(next.tabs.map((item) => item.id));
+    for (const cachedTabId of tabTranslationStates.keys()) {
+      if (!openTabIds.has(cachedTabId)) {
+        tabTranslationStates.delete(cachedTabId);
+      }
+    }
+    for (const tabItem of next.tabs) {
+      if (tabItem.sleeping) {
+        const cached = tabTranslationStates.get(tabItem.id);
+        if (cached) cached.needsReapplyAfterWake = true;
+      }
+    }
+
+    if (tabSwitched) {
       if (translating) {
         manualTranslateCancel = true;
         void api.cancelTranslation().catch(() => {});
       }
-      // Closing the translated tab destroys its WebView, so restoring is meaningless.
-      const previousStillOpen = next.tabs.some((item) => item.id === previousTabId);
-      if (previousStillOpen && previousTabId && previousPageUrl) {
-        void api
-          .restoreInlineTranslations(previousTabId, previousPageUrl)
-          .catch((cause) => notify("error", errorMessage(cause)));
+      if (previousTabId && previousTab && openTabIds.has(previousTabId)) {
+        snapshotActiveTabTranslation(previousTabId, previousUrl);
       }
+      restoreStateForTab(nextTab);
+    } else if (sameTabUrlChanged) {
+      if (translating) {
+        manualTranslateCancel = true;
+        void api.cancelTranslation().catch(() => {});
+      }
+      if (previousTabId) tabTranslationStates.delete(previousTabId);
       clearArticle();
     }
+
     browser = next;
     if (nextTab && !addressFocused) {
       address = nextTab.url === "tb://start" ? "" : nextTab.url;
     }
+
+    if (nextTab && !nextTab.sleeping && !nextTab.loading) {
+      const woken = tabTranslationStates.get(nextTab.id);
+      if (woken?.needsReapplyAfterWake && woken.url === nextTab.url) {
+        woken.needsReapplyAfterWake = false;
+        inlineMode = false;
+        void applySavedTranslationIfAvailable(nextTab.id, nextTab.url, woken.bilingualAll);
+      }
+    }
+  }
+
+  function snapshotActiveTabTranslation(tabId: string, fallbackUrl?: string) {
+    if (!inlineMode || !tabId) return;
+    tabTranslationStates.set(tabId, {
+      url: article?.url ?? fallbackUrl ?? "",
+      article,
+      translations: { ...translations },
+      errors: { ...errors },
+      progress: { ...progress },
+      inlineMode: true,
+      bilingualAll,
+      needsReapplyAfterWake: false,
+    });
+  }
+
+  function restoreStateForTab(tab: BrowserState["tabs"][number] | undefined): boolean {
+    if (tab) {
+      const saved = tabTranslationStates.get(tab.id);
+      if (saved && saved.inlineMode && saved.url === tab.url) {
+        article = saved.article;
+        translations = saved.translations;
+        errors = saved.errors;
+        progress = { ...saved.progress };
+        inlineMode = true;
+        bilingualAll = saved.bilingualAll;
+        autoTranslatePrompt = null;
+        return true;
+      }
+    }
+    clearArticle();
+    return false;
   }
 
   function clearArticle() {
@@ -474,6 +545,7 @@
 
   async function restoreInlinePage() {
     if (!inlineMode || !activeTab) return;
+    tabTranslationStates.delete(activeTab.id);
     await api.restoreInlineTranslations(
       activeTab.id,
       article?.url ?? activeTab.url,
@@ -538,6 +610,7 @@
     try {
       if (translating) await api.cancelTranslation();
       await restoreInlineBeforeLeaving();
+      if (activeTab) tabTranslationStates.delete(activeTab.id);
       clearArticle();
       applyBrowser(await api.navigate(target));
     } catch (cause) {
@@ -551,9 +624,8 @@
       setTargetScrollProgress(0);
       if (!overlayKind) {
         if (translating) await api.cancelTranslation();
-        await restoreInlineBeforeLeaving();
+        if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
         await api.syncReadingPosition().catch(() => {});
-        clearArticle();
       }
       applyBrowser(await api.newTab());
       if (overlayKind) {
@@ -573,13 +645,13 @@
     const closingActive = id === browser.activeTab;
     try {
       if (closingActive && translating) await api.cancelTranslation();
+      tabTranslationStates.delete(id);
       if (audibleTabs[id]) {
         const nextAudible = { ...audibleTabs };
         delete nextAudible[id];
         audibleTabs = nextAudible;
       }
       applyBrowser(await api.closeTab(id));
-      if (closingActive) clearArticle();
       updateLayout();
     } catch (cause) {
       notify("error", errorMessage(cause));
@@ -590,9 +662,8 @@
     try {
       if (!overlayKind) {
         if (translating) await api.cancelTranslation();
-        await restoreInlineBeforeLeaving();
+        if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
         await api.syncReadingPosition().catch(() => {});
-        clearArticle();
       }
       applyBrowser(await api.newPrivateTab(url));
       if (overlayKind) {
@@ -972,9 +1043,8 @@
       scrollCollapsed = false;
       setTargetScrollProgress(0);
       if (translating) await api.cancelTranslation();
-      await restoreInlineBeforeLeaving();
+      if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
       await api.syncReadingPosition().catch(() => {});
-      clearArticle();
       applyBrowser(await api.selectTab(id));
       await tick();
       updateLayout();
@@ -986,9 +1056,8 @@
   async function moveTab(tabId: string, workspaceId: string) {
     try {
       if (translating) await api.cancelTranslation();
-      await restoreInlineBeforeLeaving();
+      if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
       await api.syncReadingPosition().catch(() => {});
-      clearArticle();
       applyBrowser(await api.moveTabToWorkspace(tabId, workspaceId));
       updateLayout();
       notify("success", t("toast.tabMoved"));
@@ -1000,9 +1069,8 @@
   async function switchWorkspace(id: string) {
     try {
       if (translating) await api.cancelTranslation();
-      await restoreInlineBeforeLeaving();
+      if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
       await api.syncReadingPosition().catch(() => {});
-      clearArticle();
       applyBrowser(await api.switchWorkspace(id));
       await closeOverlay();
     } catch (cause) { notify("error", errorMessage(cause)); }
@@ -1041,9 +1109,8 @@
     workspaceBusy = true;
     try {
       if (translating) await api.cancelTranslation();
-      await restoreInlineBeforeLeaving();
+      if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
       await api.syncReadingPosition().catch(() => {});
-      clearArticle();
       applyBrowser(await api.createWorkspace(name));
       await closeOverlay();
     } catch (cause) {
@@ -1078,9 +1145,8 @@
     workspaceBusy = true;
     try {
       if (translating) await api.cancelTranslation();
-      await restoreInlineBeforeLeaving();
+      if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
       await api.syncReadingPosition().catch(() => {});
-      clearArticle();
       applyBrowser(await api.deleteWorkspace(workspace.id));
       await closeOverlay();
     } catch (cause) {
@@ -1094,6 +1160,7 @@
     try {
       if (translating) await api.cancelTranslation();
       await restoreInlineBeforeLeaving();
+      if (activeTab) tabTranslationStates.delete(activeTab.id);
       clearArticle();
       applyBrowser(await api.goBack());
     } catch (cause) {
@@ -1105,6 +1172,7 @@
     try {
       if (translating) await api.cancelTranslation();
       await restoreInlineBeforeLeaving();
+      if (activeTab) tabTranslationStates.delete(activeTab.id);
       clearArticle();
       applyBrowser(await api.goForward());
     } catch (cause) {
@@ -1116,6 +1184,7 @@
     try {
       if (translating) await api.cancelTranslation();
       await restoreInlineBeforeLeaving();
+      if (activeTab) tabTranslationStates.delete(activeTab.id);
       clearArticle();
       applyBrowser(await api.reload());
     } catch (cause) {
@@ -1194,8 +1263,7 @@
     if (!tab) return;
     try {
       if (translating) await api.cancelTranslation();
-      await restoreInlineBeforeLeaving();
-      clearArticle();
+      if (activeTab) snapshotActiveTabTranslation(activeTab.id, activeTab.url);
       applyBrowser(await api.newTab(tab.url));
       updateLayout();
     } catch (cause) {
@@ -1379,10 +1447,15 @@
     }
   }
 
-  async function applySavedTranslationIfAvailable(tabId: string, pageUrl: string) {
+  async function applySavedTranslationIfAvailable(
+    tabId: string,
+    pageUrl: string,
+    forceBilingual?: boolean,
+  ) {
     if (translating || inlineMode) return;
     const current = activeTab;
     if (!current || current.id !== tabId || current.isPrivate || current.url !== pageUrl) return;
+    const useBilingual = forceBilingual ?? bilingualAll;
     try {
       const extracted = await api.extractArticle();
       if (activeTab?.id !== tabId || activeTab?.url !== pageUrl || inlineMode || translating) return;
@@ -1403,11 +1476,14 @@
         if (inlineKey) inlineItems.push({ key: inlineKey, translation: item.translation });
       }
       if (inlineItems.length === 0) return;
-      await api.applyInlineTranslations(tabId, extracted.url, inlineItems);
+      await api.applyInlineTranslations(tabId, extracted.url, inlineItems, useBilingual);
       article = extracted;
       translations = nextTranslations;
       errors = {};
+      progress = { done: saved.length, total: queue.length };
+      bilingualAll = useBilingual;
       inlineMode = true;
+      snapshotActiveTabTranslation(tabId, extracted.url);
       notify("info", t("toast.loadedInlineCount", { count: inlineItems.length }));
     } catch {
       // Auto-applying saved translations is best-effort.
@@ -1797,6 +1873,9 @@
     }
 
     if (article !== sourceArticle) return;
+    if (sourceTabId && inlineMode) {
+      snapshotActiveTabTranslation(sourceTabId, sourceArticle.url);
+    }
     if (batchFailureCount > 0 && lastError) {
       notify("error", t("toast.batchFailed", { count: batchFailureCount, error: lastError }));
     } else if (missingTotal > 0) {
@@ -1822,6 +1901,7 @@
   async function restoreOriginalPage() {
     try {
       if (translating) await api.cancelTranslation();
+      if (activeTab) tabTranslationStates.delete(activeTab.id);
       await restoreInlinePage();
       clearArticle();
       notify("success", t("toast.restoredOriginal"));
@@ -2518,6 +2598,7 @@
             ],
             bilingualAll,
           );
+          snapshotActiveTabTranslation(activeTab.id, article.url);
           notify("success", t("toast.segmentRetranslated"));
         }
       } else if (action.type === "edit" && action.key) {
@@ -2537,6 +2618,7 @@
             [targetBlock.id]: { ...prev, translation: edited, uncertain: false, notes: [] },
           };
         }
+        if (activeTab) snapshotActiveTabTranslation(activeTab.id, article.url);
         notify("success", t("toast.segmentEdited"));
       } else if (action.type === "report-translation") {
         const targetBlock = action.key

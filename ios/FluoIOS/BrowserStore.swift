@@ -72,6 +72,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
     var lastActiveAt: Date = Date()
     var cameFromStartPage: Bool = false
     var dismissedAutoTranslateURL: String? = nil
+    var restoreDisplayModeAfterSleep: InlineDisplayMode? = nil
 
     var isStartPage: Bool {
         urlString == FluoUserDataSnapshot.startPageURL
@@ -287,6 +288,9 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
 
     func putToSleep() {
         guard !isStartPage, !isSleeping else { return }
+        if displayMode != .original {
+            restoreDisplayModeAfterSleep = displayMode
+        }
         isSleeping = true
         displayMode = .original
         webView.stopLoading()
@@ -360,6 +364,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         }
         if let target = Self.resolveInputToURL(trimmed, searchEngine: searchEngine) {
             displayMode = .original
+            restoreDisplayModeAfterSleep = nil
             dismissedAutoTranslateURL = nil
             urlString = target.absoluteString
             canGoBack = webView.canGoBack || cameFromStartPage
@@ -375,6 +380,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         dismissedAutoTranslateURL = nil
         cameFromStartPage = true
         displayMode = .original
+        restoreDisplayModeAfterSleep = nil
         urlString = FluoUserDataSnapshot.startPageURL
         title = "Fluo"
         progress = 0
@@ -396,6 +402,7 @@ final class BrowserTab: NSObject, Identifiable, ObservableObject, WKNavigationDe
         pageErrorText = nil
         if isStartPage, let wvUrl = webView.url, wvUrl.absoluteString != "about:blank" {
             displayMode = .original
+            restoreDisplayModeAfterSleep = nil
             urlString = wvUrl.absoluteString
             title = webView.title ?? (wvUrl.host ?? "Fluo")
             canGoBack = webView.canGoBack || cameFromStartPage
@@ -764,6 +771,12 @@ final class BrowserStore: ObservableObject {
             if loadedTab.id == self.activeTabId {
                 self.liveWebSelection = ""
             }
+            if let restoreMode = loadedTab.restoreDisplayModeAfterSleep {
+                loadedTab.restoreDisplayModeAfterSleep = nil
+                if restoreMode != .original, loadedTab.id == self.activeTabId, !self.isTranslating {
+                    self.translateActiveTab(bilingual: restoreMode == .bilingual)
+                }
+            }
         }
         AdBlockManager.shared.apply(
             to: tab.webView,
@@ -1008,7 +1021,7 @@ final class BrowserStore: ObservableObject {
         guard !hasCheckedForUpdate, !userData.disableUpdatePopup, onboardingCompleted else { return }
         hasCheckedForUpdate = true
         let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.1.1"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.1.2"
         guard let apiURL = URL(string: "https://api.github.com/repos/apple-out/Fluo/releases/latest") else {
             return
         }
