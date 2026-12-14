@@ -4,7 +4,7 @@
 
 If you discover a security vulnerability in **Fluo**, please report it privately via GitHub Security Advisories instead of opening a public issue:
 
-- **Private Security Advisory:** https://github.com/apple-out/transratebrowser/security/advisories/new
+- **Private Security Advisory:** https://github.com/apple-out/Fluo/security/advisories/new
 
 Please include reproduction steps, affected version/commit, and potential impact. We will review and respond via the advisory thread.
 
