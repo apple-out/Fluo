@@ -17,9 +17,9 @@
 # Fluo — *Browse in flow. Translate on-device.*
 > **畅享无阻浏览，设备端即时翻译。**
 
-> 🌐 **项目主页（支持四语切换）：** https://apple-out.github.io/transratebrowser/  
-> 📦 **Windows 公开测试版下载：** https://github.com/apple-out/transratebrowser/releases  
-> 🐞 **问题与误译反馈（GitHub Issues）：** https://github.com/apple-out/transratebrowser/issues/new/choose
+> 🌐 **项目主页（支持四语切换）：** https://apple-out.github.io/Fluo/  
+> 📦 **Windows 公开测试版下载：** https://github.com/apple-out/Fluo/releases  
+> 🐞 **问题与误译反馈（GitHub Issues）：** https://github.com/apple-out/Fluo/issues/new/choose
 
 **Fluo** *(世界语“流畅、流利”之意)* 是一款基于 Windows 原生 WebView2 的轻量级智能网页翻译浏览器，内置基于量子化 Apache 2.0 GGUF 本地大模型（`Hy-MT2` / `llama.cpp` + Vulkan）的**离线原地无损翻译**，同时兼容 **Google Gemini**、**OpenAI 兼容接口**、**OpenAI Legacy / ChatGPT OAuth** 与**本地桥接**。
 
