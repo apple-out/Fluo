@@ -43,7 +43,7 @@
 
 ## クイックスタート (Windows 10 / 11 x64)
 
-1. [GitHub Releases](https://github.com/apple-out/transratebrowser/releases) から `Fluo-v0.1.0-win64.zip` をダウンロードします。
+1. [GitHub Releases](https://github.com/apple-out/transratebrowser/releases) から `Fluo-v0.1.2-win64.zip` をダウンロードします。
 2. 任意のフォルダーに展開し、`Fluo.exe` を起動します（同梱の `llama.dll`・`ggml*.dll`・MSVC ランタイム DLL は同じフォルダーに置いたままにしてください）。
 3. 初回起動の言語選択で言語を選んだ後、**翻訳 ▾ → 推奨モデルのダウンロード** で即座にオフライン翻訳を開始できます。
 
