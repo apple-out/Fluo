@@ -1,12 +1,12 @@
 <p align="center">
-  <a href="https://apple-out.github.io/transratebrowser/?lang=ko">
+  <a href="https://apple-out.github.io/Fluo/?lang=ko">
     <img src="./docs/og-banner.png" alt="Fluo — Browse in flow. Translate on-device." width="760" />
   </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/apple-out/transratebrowser/releases/latest"><img src="https://img.shields.io/github/v/release/apple-out/transratebrowser?style=flat-square&color=5b8cff" alt="Release" /></a>
-  <a href="https://github.com/apple-out/transratebrowser/releases"><img src="https://img.shields.io/github/downloads/apple-out/transratebrowser/total?style=flat-square&color=8b5cf6" alt="Downloads" /></a>
+  <a href="https://github.com/apple-out/Fluo/releases/latest"><img src="https://img.shields.io/github/v/release/apple-out/Fluo?style=flat-square&color=5b8cff" alt="Release" /></a>
+  <a href="https://github.com/apple-out/Fluo/releases"><img src="https://img.shields.io/github/downloads/apple-out/Fluo/total?style=flat-square&color=8b5cf6" alt="Downloads" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-14b8a6?style=flat-square" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64%20%7C%20iOS%2016--26%2B-0ea5e9?style=flat-square" alt="Platform: Windows x64 & iOS" />
   <a href="./THIRD_PARTY_LICENSES.md"><img src="https://img.shields.io/badge/On--Device%20AI-Hy--MT2%20(Apache%202.0)-22c55e?style=flat-square" alt="Hy-MT2 Apache 2.0" /></a>
@@ -48,13 +48,13 @@
 ## 빠른 시작 (Windows 10 / 11 x64 & iOS 16–26+)
 
 ### Windows 10 / 11 (x64)
-1. [GitHub Releases](https://github.com/apple-out/transratebrowser/releases)에서 최신 포터블 ZIP(`Fluo-v0.1.2-win64.zip`)을 내려받습니다.
+1. [GitHub Releases](https://github.com/apple-out/Fluo/releases)에서 최신 포터블 ZIP(`Fluo-v0.1.2-win64.zip`)을 내려받습니다.
 2. 압축을 푼 뒤 폴더 안의 **`Fluo.exe`** 를 실행합니다.
    - 함께 포함된 `llama.dll`, `ggml*.dll`, VC++ 런타임 DLL 파일들이 같은 폴더에 있어야 범용 CPU 및 Vulkan GPU 가속이 정상 동작합니다.
 3. 첫 실행 언어 선택에서 언어를 고른 뒤 상단 **`번역 ▾` → 권장 모델 다운로드**(`Hy-MT2-1.8B`, Apache 2.0)를 누르면 바로 오프라인 번역을 시작할 수 있습니다.
 
 ### iOS / iPhone (iOS 16–26+ · 공식 Liquid Glass UI)
-1. [GitHub Releases](https://github.com/apple-out/transratebrowser/releases) 또는 `release-tester/Fluo-iOS-v0.1.2-unsigned.ipa`에서 무서명 IPA를 내려받습니다.
+1. [GitHub Releases](https://github.com/apple-out/Fluo/releases) 또는 `release-tester/Fluo-iOS-v0.1.2-unsigned.ipa`에서 무서명 IPA를 내려받습니다.
 2. **Sideloadly**, **AltStore**, 또는 **SideStore**를 사용해 본인 Apple ID로 서명하여 iPhone에 설치합니다.
 3. 앱 내 **설정 → 온디바이스 모델 관리**에서 iPhone RAM에 최적화된 2-Bit(572MB) 또는 1.25-Bit `Hy-MT2` 모델을 내려받거나 Gemini/OpenAI API 키(iOS Keychain 암호화)를 연결해 즉시 번역을 사용할 수 있습니다.
 
