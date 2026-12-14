@@ -43,7 +43,7 @@
 
 ## 快速开始 (Windows 10 / 11 x64)
 
-1. 前往 [GitHub Releases](https://github.com/apple-out/transratebrowser/releases) 下载最新便携包 `Fluo-v0.1.0-win64.zip`。
+1. 前往 [GitHub Releases](https://github.com/apple-out/transratebrowser/releases) 下载最新便携包 `Fluo-v0.1.2-win64.zip`。
 2. 解压至任意目录（确保 `llama.dll`、`ggml*.dll` 与 VC++ 运行库留在同一文件夹内），双击 **`Fluo.exe`** 即可运行。
 3. 在首次启动语言选择弹窗选定语言后，点击工具栏 **`翻译 ▾` → 下载推荐模型** 即可启用离线本地翻译。
 
