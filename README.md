@@ -47,13 +47,13 @@ Designed for reading long technical wikis, web fiction, and multilingual pages d
 ## Quick Start (Windows 10 / 11 x64 & iOS 16–26+)
 
 ### Windows 10 / 11 (x64)
-1. Download the latest portable ZIP (`Fluo-v0.1.0-win64.zip`) from [GitHub Releases](https://github.com/apple-out/transratebrowser/releases).
+1. Download the latest portable ZIP (`Fluo-v0.1.2-win64.zip`) from [GitHub Releases](https://github.com/apple-out/transratebrowser/releases).
 2. Extract the archive and launch **`Fluo.exe`**.
    - Keep the bundled `.dll` files (`llama.dll`, `ggml*.dll`, MSVC runtime DLLs) in the same folder as `Fluo.exe` so universal CPU & Vulkan backends load cleanly.
 3. Choose your preferred interface & target language on first launch, then click **`Translate ▾` → Download Recommended Model** (`Hy-MT2-1.8B`, Apache 2.0) for offline translation, or add an API key in **Settings → AI & Models**.
 
 ### iOS / iPhone (iOS 16–26+ · Official Liquid Glass UI)
-1. Download `Fluo-iOS-v0.1.0-unsigned.ipa` from [GitHub Releases](https://github.com/apple-out/transratebrowser/releases) (or `release-tester/`).
+1. Download `Fluo-iOS-v0.1.2-unsigned.ipa` from [GitHub Releases](https://github.com/apple-out/transratebrowser/releases) (or `release-tester/`).
 2. Sideload onto your iPhone using **Sideloadly**, **AltStore**, or **SideStore** with your Apple ID.
 3. In **Settings → On-Device Model Manager**, download the 2-Bit (572 MB) or 1.25-Bit `Hy-MT2` GGUF model (or configure a Gemini / OpenAI API key stored in iOS Keychain) and start translating inline.
 
