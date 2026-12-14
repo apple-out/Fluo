@@ -16,9 +16,9 @@
 
 # Fluo — *Browse in flow. Translate on-device.*
 
-> 🌐 **Official Website (4 Languages):** https://apple-out.github.io/transratebrowser/  
-> 📦 **Download Windows & iOS Open Beta:** https://github.com/apple-out/transratebrowser/releases  
-> 🐞 **Unlimited Bug & Translation Reports:** https://github.com/apple-out/transratebrowser/issues/new/choose
+> 🌐 **Official Website (4 Languages):** https://apple-out.github.io/Fluo/  
+> 📦 **Download Windows & iOS Open Beta:** https://github.com/apple-out/Fluo/releases  
+> 🐞 **Unlimited Bug & Translation Reports:** https://github.com/apple-out/Fluo/issues/new/choose
 
 **Fluo** *(Esperanto for "flow / fluency")* is a lightweight **Windows WebView2** and **iOS WKWebView (Apple's official iOS 26 Liquid Glass UI)** browser with **on-device AI inline translation** powered by quantized Apache 2.0 GGUF models (`Hy-MT2` via `llama.cpp` + Vulkan / Metal / CPU) alongside optional cloud APIs (**Google Gemini**, **OpenAI-compatible**, **OpenAI Legacy / ChatGPT OAuth**, and **Local Bridge**).
 
