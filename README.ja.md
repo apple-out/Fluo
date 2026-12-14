@@ -17,9 +17,9 @@
 # Fluo — *Browse in flow. Translate on-device.*
 > **途切れない流れで閲覧し、デバイス上で瞬時に翻訳。**
 
-> 🌐 **公式プロジェクトページ（4言語対応）:** https://apple-out.github.io/transratebrowser/  
-> 📦 **Windows オープンベータダウンロード:** https://github.com/apple-out/transratebrowser/releases  
-> 🐞 **バグ・誤訳レポート (GitHub Issues):** https://github.com/apple-out/transratebrowser/issues/new/choose
+> 🌐 **公式プロジェクトページ（4言語対応）:** https://apple-out.github.io/Fluo/  
+> 📦 **Windows オープンベータダウンロード:** https://github.com/apple-out/Fluo/releases  
+> 🐞 **バグ・誤訳レポート (GitHub Issues):** https://github.com/apple-out/Fluo/issues/new/choose
 
 **Fluo** *(エスペラント語で「流れ・流暢さ」)* は、Windows ネイティブ WebView2 をベースに、量子化 Apache 2.0 GGUF ローカル LLM (`Hy-MT2` / `llama.cpp` + Vulkan) とクラウド AI（**Google Gemini**、**OpenAI 互換 API**、**OpenAI レガシー / ChatGPT OAuth**、**ローカルブリッジ**）を統合した高速オンデバイス翻訳ブラウザです。
 
