@@ -17,9 +17,9 @@
 # Fluo — *Browse in flow. Translate on-device.*
 > **막힘없는 흐름으로 탐색하고, 기기에서 즉시 번역하다.**
 
-> 🌐 **공식 프로젝트 페이지 (4개국어):** https://apple-out.github.io/transratebrowser/  
-> 📦 **Windows & iOS 오픈 베타 다운로드:** https://github.com/apple-out/transratebrowser/releases  
-> 🐞 **무제한 버그 · 오역 제보 (GitHub Issues):** https://github.com/apple-out/transratebrowser/issues/new/choose
+> 🌐 **공식 프로젝트 페이지 (4개국어):** https://apple-out.github.io/Fluo/  
+> 📦 **Windows & iOS 오픈 베타 다운로드:** https://github.com/apple-out/Fluo/releases  
+> 🐞 **무제한 버그 · 오역 제보 (GitHub Issues):** https://github.com/apple-out/Fluo/issues/new/choose
 
 **Fluo**(에스페란토로 *‘흐름 · 유창함’*)는 **Windows 네이티브 WebView2** 및 **iOS WKWebView (Apple 공식 iOS 26 Liquid Glass UI)** 위에 양자화 Apache 2.0 GGUF 로컬 AI 모델(`Hy-MT2` · `llama.cpp` + Vulkan / Metal / CPU)과 클라우드 AI(**Google Gemini**, **OpenAI 호환 API**, **OpenAI 레거시 / ChatGPT OAuth**, **로컬 브리지**)를 결합한 **온디바이스 인라인 번역 브라우저**입니다.
 
