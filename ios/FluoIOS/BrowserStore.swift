@@ -1021,7 +1021,7 @@ final class BrowserStore: ObservableObject {
         guard !hasCheckedForUpdate, !userData.disableUpdatePopup, onboardingCompleted else { return }
         hasCheckedForUpdate = true
         let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.1.2"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.1.25"
         guard let apiURL = URL(string: "https://api.github.com/repos/apple-out/Fluo/releases/latest") else {
             return
         }

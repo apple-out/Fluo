@@ -3273,6 +3273,48 @@ fn normalize_korean_narration_endings(out: &mut String) {
                 s = s.replace(non_plain, plain);
             }
         }
+        if s.contains("게요") {
+            let mut fixed = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            while let Some(pos) = rest.find("게요") {
+                let prefix = &rest[..pos];
+                let after = &rest[pos + "게요".len()..];
+                if after.starts_with(['.', '!', '…', '\n', ')']) {
+                    if let Some(prev_ch) = prefix.chars().last() {
+                        if ('\u{AC00}'..='\u{D7A3}').contains(&prev_ch) {
+                            let code = prev_ch as u32;
+                            let jong = (code - 0xAC00) % 28;
+                            if prev_ch == '을' {
+                                let stem = &prefix[..prefix.len() - prev_ch.len_utf8()];
+                                if stem
+                                    .chars()
+                                    .last()
+                                    .map_or(false, has_korean_final_consonant)
+                                {
+                                    fixed.push_str(stem);
+                                    fixed.push_str("겠다");
+                                    rest = after;
+                                    continue;
+                                }
+                            } else if jong == 8 {
+                                let stem = &prefix[..prefix.len() - prev_ch.len_utf8()];
+                                let base_syll = char::from_u32(code - 8).unwrap_or(prev_ch);
+                                fixed.push_str(stem);
+                                fixed.push(base_syll);
+                                fixed.push_str("겠다");
+                                rest = after;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                fixed.push_str(prefix);
+                fixed.push_str("게요");
+                rest = after;
+            }
+            fixed.push_str(rest);
+            s = fixed;
+        }
         // Generic `<ㅆ-batchim Hangul>어요` / `<ㅆ-batchim Hangul>죠` -> `<syllable>다` at sentence end
         for suffix in ["어요", "죠"] {
             if s.contains(suffix) {
@@ -3552,15 +3594,17 @@ fn unwrap_soft_wrapped_prose(text: &str) -> String {
         let prev_ends_sentence = prev.ends_with([
             '.', '!', '?', ':', ';', '。', '！', '？', '”', '’', '」', '』', ')', ']',
         ]);
+        let next_is_table_row = prev.trim_start().starts_with('|') || trimmed.starts_with('|');
         let next_starts_continuation = trimmed
             .chars()
             .next()
-            .map(|c| !matches!(c, '-' | '*' | '•' | '·' | '[' | '「' | '『'))
+            .map(|c| !matches!(c, '-' | '*' | '•' | '·' | '|' | '[' | '「' | '『'))
             .unwrap_or(false);
         let prev_was_prose = prev.contains(' ')
             && !prev_is_all_caps_heading
             && !prev_is_single_token
-            && !prev_ends_sentence;
+            && !prev_ends_sentence
+            && !next_is_table_row;
         if prev_was_prose && next_starts_continuation && !trimmed.is_empty() {
             out.push(' ');
             out.push_str(trimmed);
@@ -3999,44 +4043,176 @@ fn preprocess_source_text(source_text: &str, norm_target: &str) -> String {
     s
 }
 
-fn fix_english_billion_to_korean(source_text: &str, out: &mut String) {
-    let lower = source_text.to_ascii_lowercase();
-    if !lower.contains("billion") || !out.contains('억') {
-        return;
-    }
-    let mut scan = lower.as_str();
-    while let Some(pos) = scan.find("billion") {
-        let before = scan[..pos].trim_end();
-        let num_start = before
-            .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let num_str = before[num_start..].trim();
-        if !num_str.is_empty() && num_str.chars().any(|c| c.is_ascii_digit()) {
-            if let Ok(val) = num_str.parse::<f64>() {
-                let eok_val = val * 10.0;
-                let formatted_eok = if (eok_val - eok_val.round()).abs() < 1e-6 {
-                    format!("{}", eok_val.round() as i64)
-                } else {
-                    let s = format!("{eok_val:.2}");
-                    s.trim_end_matches('0').trim_end_matches('.').to_string()
-                };
-                let wrong_with_space = format!("{num_str} 억");
-                let wrong_tight = format!("{num_str}억");
-                let right_tight = format!("{formatted_eok}억");
-                if out.contains(&wrong_with_space) {
-                    *out = out.replace(&wrong_with_space, &right_tight);
-                }
-                if out.contains(&wrong_tight) {
-                    *out = out.replace(&wrong_tight, &right_tight);
-                }
-            }
+fn format_u64_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx) % 3 == 0 {
+            out.push(',');
         }
-        scan = &scan[pos + "billion".len()..];
+        out.push(ch);
+    }
+    out
+}
+
+fn format_scaled_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{}", v.round() as u64)
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
+fn replace_number_before_unit_boundary(out: &mut String, bad_num: &str, unit: &str, replacement: &str) {
+    for space in [" ", ""] {
+        let pat = format!("{bad_num}{space}{unit}");
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(&pat) {
+            let abs = search_from + rel;
+            let prev_digit = out[..abs].chars().last().map_or(false, |c| c.is_ascii_digit());
+            if !prev_digit {
+                out.replace_range(abs..abs + pat.len(), replacement);
+                search_from = abs + replacement.len();
+            } else {
+                search_from = abs + pat.len();
+            }
+        }
+    }
+}
+
+fn fix_english_billion_to_korean(source_text: &str, out: &mut String) {
+    let has_eok = out.contains('억');
+    let has_man = out.contains('만');
+    if !has_eok && !has_man {
+        return;
+    }
+    let bytes = source_text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit()
+                    || ((bytes[end] == b'.' || bytes[end] == b',')
+                        && end + 1 < bytes.len()
+                        && bytes[end + 1].is_ascii_digit()))
+            {
+                end += 1;
+            }
+            let num_str: String = source_text[start..end]
+                .chars()
+                .filter(|&c| c != ',')
+                .collect();
+            let before_prefix = source_text[..start].trim_end();
+            let has_currency = before_prefix.ends_with(['$', '€', '£', '¥']);
+            let tail_raw = &source_text[end..];
+            let tail_lower = tail_raw.trim_start().to_ascii_lowercase();
+            let is_billion = tail_lower.starts_with("billion")
+                || (has_currency
+                    && tail_raw.starts_with('B')
+                    && tail_raw[1..]
+                        .chars()
+                        .next()
+                        .map_or(true, |c| !c.is_ascii_alphanumeric()));
+            let is_million = tail_lower.starts_with("million")
+                || (has_currency
+                    && tail_raw.starts_with('M')
+                    && tail_raw[1..]
+                        .chars()
+                        .next()
+                        .map_or(true, |c| !c.is_ascii_alphanumeric()));
+            if let Ok(val) = num_str.parse::<f64>() {
+                if is_billion && has_eok {
+                    let right = format!("{}억", format_scaled_num(val * 10.0));
+                    replace_number_before_unit_boundary(out, &num_str, "억", &right);
+                } else if is_million && has_man && val >= 1.0 {
+                    let man_round = (val * 100.0).round() as u64;
+                    let right = if man_round >= 10_000 {
+                        let eok_i = man_round / 10_000;
+                        let rem_m = man_round % 10_000;
+                        if rem_m == 0 {
+                            format!("{eok_i}억")
+                        } else {
+                            format!("{eok_i}억 {}만", format_u64_with_commas(rem_m))
+                        }
+                    } else {
+                        format!("{}만", format_u64_with_commas(man_round))
+                    };
+                    let wrong_10x = val * 10.0;
+                    let wrong_10x_plain = format_scaled_num(wrong_10x);
+                    replace_number_before_unit_boundary(out, &wrong_10x_plain, "만", &right);
+                    if (wrong_10x - wrong_10x.round()).abs() < 1e-6 {
+                        let wrong_10x_commas = format_u64_with_commas(wrong_10x.round() as u64);
+                        if wrong_10x_commas != wrong_10x_plain {
+                            replace_number_before_unit_boundary(
+                                out,
+                                &wrong_10x_commas,
+                                "만",
+                                &right,
+                            );
+                        }
+                    }
+                    replace_number_before_unit_boundary(out, &num_str, "만", &right);
+                    if (val - val.round()).abs() < 1e-6 {
+                        let val_commas = format_u64_with_commas(val.round() as u64);
+                        if val_commas != num_str {
+                            replace_number_before_unit_boundary(out, &val_commas, "만", &right);
+                        }
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn replace_particle_at_boundary(
+    out: &mut String,
+    token_end: usize,
+    pairs: &[(&str, &str)],
+) -> Option<usize> {
+    let after = &out[token_end..];
+    for (bad_p, good_p) in pairs {
+        if let Some(tail) = after.strip_prefix(bad_p) {
+            let ok_boundary = tail.is_empty()
+                || tail.starts_with(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | ')')
+                });
+            if ok_boundary {
+                out.replace_range(token_end..token_end + bad_p.len(), good_p);
+                return Some(token_end + good_p.len());
+            }
+        }
+    }
+    None
+}
+
 fn fix_korean_code_token_particles(out: &mut String) {
+    for closer in ["`", "”", "’"] {
+        for p in ["은", "는", "을", "를", "과", "와", "으로", "로"] {
+            let pat = format!("{closer} {p}");
+            let mut search_from = 0usize;
+            while let Some(rel) = out[search_from..].find(&pat) {
+                let abs = search_from + rel;
+                let after = &out[abs + pat.len()..];
+                let ok_boundary = after.is_empty()
+                    || after.starts_with(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
+                    });
+                if ok_boundary {
+                    out.replace_range(abs + closer.len()..abs + closer.len() + 1, "");
+                    search_from = abs + closer.len() + p.len();
+                } else {
+                    search_from = abs + pat.len();
+                }
+            }
+        }
+    }
+
     const VOWEL_SUFFIXES: &[&str] = &[
         ".cpp", ".rs", ".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".md", ".sh", ".css", ".txt",
         ".java", ".swift", ".kt", ".exe", ".wasm", "er]]", "or]]", "ash", "esh", "ish", "osh",
@@ -4132,40 +4308,43 @@ fn fix_korean_code_token_particles(out: &mut String) {
             }
         }
     }
-    // Identifier/version digits attached to ASCII letters/punctuation (e.g. `(AV1)는` -> `(AV1)은`, `DDR5은` -> `DDR5는`).
-    for (digit, is_batchim) in [
-        ('0', true),
-        ('1', true),
-        ('3', true),
-        ('6', true),
-        ('7', true),
-        ('8', true),
-        ('2', false),
-        ('4', false),
-        ('5', false),
-        ('9', false),
+    for (digit, is_batchim, is_rieul_or_vowel_ro) in [
+        ('0', true, false),
+        ('1', true, true),
+        ('3', true, false),
+        ('6', true, false),
+        ('7', true, true),
+        ('8', true, true),
+        ('2', false, true),
+        ('4', false, true),
+        ('5', false, true),
+        ('9', false, true),
     ] {
         let pairs: &[(&str, &str)] = if is_batchim {
             &[("는", "은"), ("가", "이"), ("를", "을"), ("와", "과")]
         } else {
             &[("은", "는"), ("이", "가"), ("을", "를"), ("과", "와")]
         };
-        for paren_opt in ["", ")"] {
-            let suffix = format!("{digit}{paren_opt}");
+        for closer_opt in ["", "`", ")"] {
+            let suffix = format!("{digit}{closer_opt}");
             for (bad_p, good_p) in pairs {
                 let pat = format!("{suffix}{bad_p}");
                 let mut search_from = 0usize;
                 while let Some(rel) = out[search_from..].find(&pat) {
                     let abs = search_from + rel;
-                    let prev_is_ident_ascii = out[..abs].chars().last().map_or(false, |c| {
-                        c.is_ascii_alphabetic() || matches!(c, '-' | '/' | '.')
-                    });
+                    let prev_ok = if closer_opt == "`" {
+                        true
+                    } else {
+                        out[..abs].chars().last().map_or(false, |c| {
+                            c.is_ascii_alphabetic() || matches!(c, '-' | '/' | '.')
+                        })
+                    };
                     let after = &out[abs + pat.len()..];
                     let ok_boundary = after.is_empty()
                         || after.starts_with(|c: char| {
                             c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
                         });
-                    if prev_is_ident_ascii && ok_boundary {
+                    if prev_ok && ok_boundary {
                         let p_start = abs + suffix.len();
                         out.replace_range(p_start..abs + pat.len(), good_p);
                         search_from = p_start + good_p.len();
@@ -4174,7 +4353,153 @@ fn fix_korean_code_token_particles(out: &mut String) {
                     }
                 }
             }
+            if is_rieul_or_vowel_ro {
+                let pat = format!("{suffix}으로");
+                let mut search_from = 0usize;
+                while let Some(rel) = out[search_from..].find(&pat) {
+                    let abs = search_from + rel;
+                    let after = &out[abs + pat.len()..];
+                    let ok_boundary = after.is_empty()
+                        || after.starts_with(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':')
+                        });
+                    if ok_boundary {
+                        let p_start = abs + suffix.len();
+                        out.replace_range(p_start..abs + pat.len(), "로");
+                        search_from = p_start + "로".len();
+                    } else {
+                        search_from = abs + pat.len();
+                    }
+                }
+            }
         }
+    }
+
+    let mut idx = 0usize;
+    while idx < out.len() {
+        let rest = &out[idx..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if matches!(ch, '”' | '’') {
+            if let Some(prev_h) = out[..idx].chars().last() {
+                if ('\u{AC00}'..='\u{D7A3}').contains(&prev_h) {
+                    let jong = (prev_h as u32 - 0xAC00) % 28;
+                    let pairs: &[(&str, &str)] = if jong == 0 {
+                        &[
+                            ("은", "는"),
+                            ("이", "가"),
+                            ("을", "를"),
+                            ("과", "와"),
+                            ("으로", "로"),
+                        ]
+                    } else if jong == 8 {
+                        &[
+                            ("는", "은"),
+                            ("가", "이"),
+                            ("를", "을"),
+                            ("와", "과"),
+                            ("으로", "로"),
+                        ]
+                    } else {
+                        &[("는", "은"), ("가", "이"), ("를", "을"), ("와", "과")]
+                    };
+                    if let Some(next_idx) =
+                        replace_particle_at_boundary(out, idx + ch.len_utf8(), pairs)
+                    {
+                        idx = next_idx;
+                        continue;
+                    }
+                }
+            }
+        } else if ch.is_ascii_alphabetic() {
+            let ident_end_rel = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+                .unwrap_or(rest.len());
+            let tok = &rest[..ident_end_rel];
+            let after_tok = &rest[ident_end_rel..];
+            let (closer_len, in_bt) = if after_tok.starts_with('`') {
+                (1usize, true)
+            } else if after_tok.starts_with("]]") {
+                (2usize, false)
+            } else if after_tok.starts_with(')') {
+                (1usize, false)
+            } else {
+                (0usize, false)
+            };
+            let prev_ok = idx == 0
+                || out[..idx]
+                    .chars()
+                    .last()
+                    .map_or(false, |c| !c.is_ascii_alphanumeric() && c != '.');
+            if prev_ok
+                && tok.len() >= 2
+                && tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || matches!(c, '_' | '-'))
+            {
+                let lower = tok.to_ascii_lowercase();
+                let bytes = lower.as_bytes();
+                let last = bytes[bytes.len() - 1];
+                let prev = bytes[bytes.len() - 2];
+                let is_vowel = |b: u8| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u');
+                let is_consonant = |b: u8| b.is_ascii_lowercase() && !is_vowel(b);
+                let token_end = idx + ident_end_rel + closer_len;
+                let pairs_opt: Option<&[(&str, &str)]> = if last == b's'
+                    || (prev == b'v' && last == b'e')
+                    || (prev == b'c'
+                        && last == b'e'
+                        && bytes.len() >= 3
+                        && (is_vowel(bytes[bytes.len() - 3])
+                            || matches!(bytes[bytes.len() - 3], b'n' | b'r' | b'l' | b'p')))
+                {
+                    Some(&[
+                        ("은", "는"),
+                        ("이", "가"),
+                        ("을", "를"),
+                        ("과", "와"),
+                        ("으로", "로"),
+                    ])
+                } else if (is_vowel(prev) && matches!(last, b'n' | b'm'))
+                    || (prev == b's' && last == b'm')
+                    || (tok.len() >= 3
+                        && last == b'p'
+                        && ((matches!(prev, b'a' | b'e' | b'o' | b'u')
+                            && !lower.ends_with("oop")
+                            && !(lower.ends_with("oup") && !lower.ends_with("group")))
+                            || (prev == b'p' && bytes.len() >= 3 && is_vowel(bytes[bytes.len() - 3]))))
+                {
+                    Some(&[("는", "은"), ("가", "이"), ("를", "을"), ("와", "과")])
+                } else if (is_vowel(prev) && last == b'l')
+                    || (bytes.len() >= 3
+                        && is_vowel(bytes[bytes.len() - 3])
+                        && prev == b'l'
+                        && last == b'l')
+                    || (prev == b'l'
+                        && last == b'e'
+                        && (in_bt || (bytes.len() >= 3 && is_consonant(bytes[bytes.len() - 3]))))
+                {
+                    Some(&[
+                        ("는", "은"),
+                        ("가", "이"),
+                        ("를", "을"),
+                        ("와", "과"),
+                        ("으로", "로"),
+                    ])
+                } else {
+                    None
+                };
+                if let Some(pairs) = pairs_opt {
+                    if let Some(next_idx) = replace_particle_at_boundary(out, token_end, pairs) {
+                        idx = next_idx;
+                        continue;
+                    }
+                }
+            }
+            idx += ident_end_rel.max(1);
+            continue;
+        }
+        idx += ch.len_utf8();
     }
 }
 
@@ -4575,6 +4900,43 @@ fn strip_redundant_japanese_gloss_parens(out: &mut String) {
 }
 
 fn dedupe_tautological_korean_apposition(source_text: &str, out: &mut String) {
+    for (open_p, close_p) in [('(', ')'), ('（', '）')] {
+        let mut search_from = 0usize;
+        while let Some(rel_open) = out[search_from..].find(open_p) {
+            let open_abs = search_from + rel_open;
+            let after_open = &out[open_abs + open_p.len_utf8()..];
+            let Some(rel_close) = after_open.find(close_p) else {
+                break;
+            };
+            let inner = after_open[..rel_close].trim();
+            let close_end = open_abs + open_p.len_utf8() + rel_close + close_p.len_utf8();
+            let inner_chars = inner.chars().count();
+            let has_letter = inner
+                .chars()
+                .any(|c| ('가'..='힣').contains(&c) || c.is_alphabetic());
+            if (2..=32).contains(&inner_chars) && has_letter && !inner.contains(['\n', open_p]) {
+                let before_trim_len = out[..open_abs].trim_end().len();
+                let before_trim = &out[..before_trim_len];
+                if before_trim.ends_with(inner) {
+                    let start_word = before_trim_len - inner.len();
+                    let prefix_before_word = &before_trim[..start_word];
+                    let word_boundary_ok = prefix_before_word
+                        .chars()
+                        .last()
+                        .map_or(true, |c| !c.is_alphanumeric() && !('가'..='힣').contains(&c));
+                    if word_boundary_ok
+                        && !source_text.contains(out[start_word..close_end].trim())
+                    {
+                        out.replace_range(before_trim_len..close_end, "");
+                        search_from = before_trim_len;
+                        continue;
+                    }
+                }
+            }
+            search_from = open_abs + open_p.len_utf8();
+        }
+    }
+
     const CONNECTORS: &[&str] = &[
         ", 즉 ",
         " 즉, ",
@@ -4646,6 +5008,46 @@ fn dedupe_tautological_korean_apposition(source_text: &str, out: &mut String) {
         if !changed {
             break;
         }
+    }
+}
+
+fn strip_echoed_page_title_header(
+    source_text: &str,
+    page_title: Option<&str>,
+    out: &mut String,
+) {
+    let Some(title) = page_title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    if source_text.contains('\n') || !out.contains('\n') {
+        return;
+    }
+    let Some(nl_pos) = out.find('\n') else {
+        return;
+    };
+    let first_line = out[..nl_pos].trim();
+    let rest = out[nl_pos + 1..].trim_start_matches(['\r', '\n']);
+    if first_line.is_empty() || rest.is_empty() || first_line.chars().count() > 80 {
+        return;
+    }
+    let ends_like_sentence = first_line.ends_with(['.', '!', '?', '다', '요', '。']);
+    let mut id_leaked = false;
+    for raw_tok in title.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw_tok.len() >= 3
+            && raw_tok.chars().all(|c| c.is_ascii_digit())
+            && !source_text.contains(raw_tok)
+            && first_line.contains(raw_tok)
+        {
+            id_leaked = true;
+            break;
+        }
+    }
+    let dash_leaked = title.contains(" — ")
+        && first_line.contains(" — ")
+        && !source_text.contains(" — ")
+        && !ends_like_sentence;
+    if id_leaked || dash_leaked {
+        *out = rest.to_string();
     }
 }
 
@@ -4977,11 +5379,14 @@ fn looks_like_prompt_echo(source_text: &str, out: &str) -> bool {
     const ECHO_PHRASES: &[&str] = &[
         "마커를 그대로 유지",
         "마커는 그대로 유지",
+        "마커가 그대로 유지",
+        "마커를 유지한 채",
         "마커도 보존한",
         "배경 정보를 고려하여",
         "추가 설명 없이",
         "preserving [[0|...]]",
         "Preserve [[0|...]]",
+        "markers intact",
         "without additional explanation",
         "Reference the following translations",
         "Mandatory Glossary",
@@ -5381,15 +5786,13 @@ fn has_unexpected_script_glitch(source_text: &str, candidate: &str, norm_target:
             return true;
         }
     } else if norm_target == "Japanese" {
-        let src_has_hangul = source_text
-            .chars()
-            .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
-        if !src_has_hangul
-            && candidate
-                .chars()
-                .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
-        {
-            return true;
+        let mut in_bt = false;
+        for ch in candidate.chars() {
+            if ch == '`' {
+                in_bt = !in_bt;
+            } else if !in_bt && ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
+                return true;
+            }
         }
         let chars: Vec<char> = candidate.chars().collect();
         let mut i = 0usize;
@@ -5412,14 +5815,16 @@ fn has_unexpected_script_glitch(source_text: &str, candidate: &str, norm_target:
             i += 1;
         }
     } else if matches!(norm_target, "Chinese" | "Traditional Chinese") {
-        let src_has_hangul = source_text
-            .chars()
-            .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
         let src_has_kana = source_text.chars().any(|c| {
             ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{FF65}'..='\u{FF9F}').contains(&c)
         });
+        let mut in_bt = false;
         for ch in candidate.chars() {
-            if ('\u{AC00}'..='\u{D7A3}').contains(&ch) && !src_has_hangul {
+            if ch == '`' {
+                in_bt = !in_bt;
+                continue;
+            }
+            if !in_bt && ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
                 return true;
             }
             if (('\u{3040}'..='\u{30FF}').contains(&ch) || ('\u{FF65}'..='\u{FF9F}').contains(&ch))
@@ -5471,6 +5876,24 @@ fn strip_urls_and_marker_ids_for_numbers(text: &str) -> String {
     out
 }
 
+fn cand_contains_number_token(cand_flat: &str, norm_tok: &str) -> bool {
+    let mut from = 0usize;
+    while let Some(rel) = cand_flat[from..].find(norm_tok) {
+        let abs = from + rel;
+        let prev_digit = cand_flat[..abs]
+            .chars()
+            .last()
+            .map_or(false, |c| c.is_ascii_digit());
+        let after = &cand_flat[abs + norm_tok.len()..];
+        let next_digit = after.chars().next().map_or(false, |c| c.is_ascii_digit());
+        if !prev_digit && !next_digit {
+            return true;
+        }
+        from = abs + norm_tok.len();
+    }
+    false
+}
+
 fn has_numeric_or_marker_loss(source_text: &str, candidate: &str) -> bool {
     let mut scan = source_text;
     while let Some(start) = scan.find("[[") {
@@ -5520,16 +5943,55 @@ fn has_numeric_or_marker_loss(source_text: &str, candidate: &str) -> bool {
             let norm_tok: String = raw_tok.chars().filter(|&c| c != ',').collect();
             let digit_len = norm_tok.chars().filter(|c| c.is_ascii_digit()).count();
             if digit_len >= 2 || norm_tok.contains('.') {
-                if !cand_flat.contains(&norm_tok) {
-                    let tail_lower = clean_src[end..].trim_start().to_ascii_lowercase();
+                let before_prefix = clean_src[..start].trim_end();
+                let has_currency_prefix = before_prefix.ends_with(['$', '€', '£', '¥']);
+                let tail_raw = &clean_src[end..];
+                let tail_lower = tail_raw.trim_start().to_ascii_lowercase();
+                let is_short_b = has_currency_prefix
+                    && tail_raw.starts_with('B')
+                    && tail_raw[1..]
+                        .chars()
+                        .next()
+                        .map_or(true, |c| !c.is_ascii_alphanumeric());
+                let is_short_m = has_currency_prefix
+                    && tail_raw.starts_with('M')
+                    && tail_raw[1..]
+                        .chars()
+                        .next()
+                        .map_or(true, |c| !c.is_ascii_alphanumeric());
+                let direct_hit = if is_short_m || tail_lower.starts_with("million") {
+                    cand_contains_number_token(&cand_flat, &norm_tok)
+                        && (cand_flat.contains('M')
+                            || cand_flat.contains("million")
+                            || cand_flat.contains("백만"))
+                } else {
+                    cand_contains_number_token(&cand_flat, &norm_tok)
+                };
+                if !direct_hit {
                     let scaled_ok = if let Ok(val) = norm_tok.parse::<f64>() {
-                        if tail_lower.starts_with("billion") {
-                            let eok = (val * 10.0).round() as u64;
+                        if tail_lower.starts_with("billion") || is_short_b {
+                            let eok = format_scaled_num(val * 10.0);
                             cand_flat.contains(&format!("{eok}억"))
                                 || cand_flat.contains(&format!("{eok} 억"))
-                        } else if tail_lower.starts_with("million") {
-                            let man = (val * 100.0).round() as u64;
+                        } else if tail_lower.starts_with("million") || is_short_m {
+                            let man_val = val * 100.0;
+                            let man = format_scaled_num(man_val);
+                            let eok_dec = format_scaled_num(val / 100.0);
+                            let man_int = man_val.round() as u64;
+                            let split_eok_ok = man_int >= 10_000 && {
+                                let eok_i = man_int / 10_000;
+                                let rem_m = man_int % 10_000;
+                                if rem_m == 0 {
+                                    cand_flat.contains(&format!("{eok_i}억"))
+                                } else {
+                                    cand_flat.contains(&format!("{eok_i}억 {rem_m}만"))
+                                        || cand_flat.contains(&format!("{eok_i}억{rem_m}만"))
+                                }
+                            };
                             cand_flat.contains(&format!("{man}만"))
+                                || cand_flat.contains(&format!("{man} 만"))
+                                || cand_flat.contains(&format!("{eok_dec}억"))
+                                || split_eok_ok
                         } else if !norm_tok.contains('.') {
                             if let Ok(n_int) = norm_tok.parse::<u64>() {
                                 (n_int >= 10_000
@@ -5842,6 +6304,7 @@ fn has_korean_grammar_or_register_defect_with_style(
                 || clean.ends_with("십시오")
                 || clean.ends_with("죠")
                 || clean.ends_with("지요")
+                || clean.ends_with("게요")
             {
                 formal_count += 1;
             } else if clean.ends_with('다') {
@@ -6381,8 +6844,21 @@ fn output_tail_forms_ko_latin_hybrid(existing_output: &str, piece: &str) -> bool
         }
     }
     let combined = format!("{tail_prev}{piece}");
-    let Some(last_tok) = combined.split_whitespace().last() else {
+    let Some(raw_last_tok) = combined.split_whitespace().last() else {
         return false;
+    };
+    let last_tok = {
+        let mut s = raw_last_tok;
+        if let Some(idx) = s.find("[[") {
+            let after = &s[idx + 2..];
+            if let Some(pipe) = after.find('|') {
+                let id_part = &after[..pipe];
+                if !id_part.is_empty() && id_part.chars().all(|c| c.is_ascii_digit()) {
+                    s = &after[pipe + 1..];
+                }
+            }
+        }
+        s.trim_end_matches(']')
     };
     if last_tok.contains("[[")
         || last_tok.contains("http")
@@ -6451,7 +6927,12 @@ fn piece_violates_clean_step_script(
         {
             return true;
         }
-        if norm_target == "English"
+        let in_backticks = existing_output.matches('`').count() % 2 == 1;
+        if !in_backticks
+            && matches!(
+                norm_target,
+                "English" | "Japanese" | "Chinese" | "Traditional Chinese"
+            )
             && ((b0 == 0xEA && tail_incomplete.len() >= 2 && tail_incomplete[1] >= 0xB0)
                 || (0xEB..=0xEC).contains(&b0)
                 || (b0 == 0xED && tail_incomplete.len() >= 2 && tail_incomplete[1] <= 0x9E))
@@ -6460,6 +6941,7 @@ fn piece_violates_clean_step_script(
         }
     }
 
+    let in_backticks = existing_output.matches('`').count() % 2 == 1;
     for ch in valid_str.chars() {
         if ('\u{0400}'..='\u{04FF}').contains(&ch) && !src_has_cyrillic {
             return true;
@@ -6470,7 +6952,13 @@ fn piece_violates_clean_step_script(
         if ('\u{0E00}'..='\u{0E7F}').contains(&ch) && !src_has_thai {
             return true;
         }
-        if norm_target == "English" && ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
+        if !in_backticks
+            && matches!(
+                norm_target,
+                "English" | "Japanese" | "Chinese" | "Traditional Chinese"
+            )
+            && ('\u{AC00}'..='\u{D7A3}').contains(&ch)
+        {
             return true;
         }
     }
@@ -6676,25 +7164,25 @@ fn collect_script_glitch_ban_tokens(
             }
         }
     } else if norm_target == "Japanese" {
-        let src_has_hangul = source_text
-            .chars()
-            .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
-        if !src_has_hangul {
-            for ch in candidate.chars() {
-                if ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
-                    push_unique(&mut bad_chars, ch);
-                }
+        let mut in_bt = false;
+        for ch in candidate.chars() {
+            if ch == '`' {
+                in_bt = !in_bt;
+            } else if !in_bt && ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
+                push_unique(&mut bad_chars, ch);
             }
         }
     } else if matches!(norm_target, "Chinese" | "Traditional Chinese") {
-        let src_has_hangul = source_text
-            .chars()
-            .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
         let src_has_kana = source_text.chars().any(|c| {
             ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{FF65}'..='\u{FF9F}').contains(&c)
         });
+        let mut in_bt = false;
         for ch in candidate.chars() {
-            if (!src_has_hangul && ('\u{AC00}'..='\u{D7A3}').contains(&ch))
+            if ch == '`' {
+                in_bt = !in_bt;
+                continue;
+            }
+            if (!in_bt && ('\u{AC00}'..='\u{D7A3}').contains(&ch))
                 || (!src_has_kana
                     && (('\u{3040}'..='\u{30FF}').contains(&ch)
                         || ('\u{FF65}'..='\u{FF9F}').contains(&ch)))
@@ -7401,6 +7889,7 @@ fn run_completion_once(
     };
     let mut finalized =
         finalize_translated_unit(orig_source, norm_target, style, &output_for_finalize);
+    strip_echoed_page_title_header(orig_source, page_title, &mut finalized);
     apply_ios_glossary_post_enforce(orig_source, &mut finalized, seg_glossary);
     Ok((finalized, conf_tracker.summary()))
 }
@@ -7486,6 +7975,44 @@ fn translate_single_unit(
         true,
     )?;
     Ok(translated)
+}
+
+fn unwrap_numeric_backtick_spans_for_retry(source_text: &str) -> Option<String> {
+    if !source_text.contains('`') {
+        return None;
+    }
+    let mut out = String::with_capacity(source_text.len());
+    let mut rest = source_text;
+    let mut changed = false;
+    while let Some(open) = rest.find('`') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('`') {
+            let inner = &after_open[..close];
+            let is_numeric_measure = inner.chars().any(|c| c.is_ascii_digit())
+                && !inner.contains(['=', '{', '}', ';', '\n'])
+                && !inner.contains("::")
+                && !inner.contains("--")
+                && !inner.contains("->")
+                && !inner.contains("=>");
+            if is_numeric_measure && !inner.trim().is_empty() {
+                out.push_str(inner);
+                changed = true;
+            } else {
+                out.push('`');
+                out.push_str(inner);
+                out.push('`');
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('`');
+            out.push_str(after_open);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    if changed { Some(out) } else { None }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7744,8 +8271,46 @@ fn translate_single_unit_core_ios(
                     sdr_conf,
                     false,
                 ) {
+                    best_report =
+                        evaluate_translation_quality(source, &sdr_text, norm_target, style);
                     best_text = sdr_text;
                     best_conf = sdr_conf;
+                }
+            }
+        }
+    }
+
+    if best_report.marker_or_numeric_loss {
+        if let Some(unwrapped_src) = unwrap_numeric_backtick_spans_for_retry(source) {
+            let bt_preprocessed = preprocess_source_text(&unwrapped_src, norm_target);
+            let bt_prompt_src = apply_ios_glossary_pre_substitute(&bt_preprocessed, &seg_rules);
+            if let Ok((bt_cand, bt_conf)) = run_completion_once(
+                loaded,
+                source,
+                &bt_prompt_src,
+                norm_target,
+                style,
+                page_title,
+                &seg_rules,
+                retry_history,
+                false,
+                RetryMode::Stage1Retry,
+                &[],
+                None,
+            ) {
+                if should_prefer_retry_candidate_with_report(
+                    source,
+                    norm_target,
+                    style,
+                    &best_text,
+                    best_conf,
+                    best_report,
+                    &bt_cand,
+                    bt_conf,
+                    true,
+                ) {
+                    best_text = bt_cand;
+                    best_conf = bt_conf;
                 }
             }
         }
