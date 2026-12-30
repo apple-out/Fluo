@@ -135,8 +135,15 @@ jobs:
 
       - name: Generate Xcode project & build unsigned Fluo.app
         working-directory: ios
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
         run: |
           xcodegen generate
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project FluoIOS.xcodeproj \
+            -scheme FluoIOS \
+            -clonedSourcePackagesDirPath build/SourcePackages
           xcodebuild \
             -project FluoIOS.xcodeproj \
             -scheme FluoIOS \

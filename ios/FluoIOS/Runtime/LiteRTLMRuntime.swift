@@ -250,14 +250,17 @@ final class LiteRTLMRuntime: TranslationRuntime {
         do {
             for try await chunk in stream {
                 try Task.checkCancellation()
-                if chunk.finishReason != nil {
-                    break
-                }
-                let delta = chunk.toString
+                let delta = chunk.contents.compactMap { content -> String? in
+                    if case .text(let s) = content { return s }
+                    return nil
+                }.joined()
                 if !delta.isEmpty {
                     output.append(delta)
                     chunkCount += 1
                     onToken?(delta)
+                }
+                if chunk.finishReason != nil {
+                    break
                 }
             }
         } catch {
