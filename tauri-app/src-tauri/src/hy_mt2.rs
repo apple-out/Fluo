@@ -8996,6 +8996,78 @@ pub fn clean_output_for_family(family: ModelFamily, source_text: &str, raw: &str
     }
 }
 
+pub fn pack_short_paragraphs(items: &[(String, String, String)]) -> Vec<Vec<(String, String)>> {
+    let mut batches: Vec<Vec<(String, String)>> = Vec::new();
+    let mut current: Vec<(String, String)> = Vec::new();
+    let mut current_chars = 0usize;
+
+    for (key, text, kind) in items {
+        let trimmed = text.trim();
+        let char_len = trimmed.chars().count();
+        let eligible = kind == "paragraph"
+            && !trimmed.is_empty()
+            && !trimmed.contains('\n')
+            && char_len <= 95
+            && !trimmed.contains("<p0>");
+        if !eligible {
+            if !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
+                current_chars = 0;
+            }
+            batches.push(vec![(key.clone(), text.clone())]);
+            continue;
+        }
+        if !current.is_empty() && (current.len() >= 4 || current_chars + char_len > 200) {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        current.push((key.clone(), text.clone()));
+        current_chars += char_len;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+pub fn unpack_short_paragraph_batch(
+    sources: &[String],
+    raw_output: &str,
+    norm_target: &str,
+    family: ModelFamily,
+    dnt_terms: &[&str],
+) -> Option<Vec<String>> {
+    if sources.is_empty() {
+        return Some(Vec::new());
+    }
+    let cleaned_full = clean_output_for_family(family, "", raw_output);
+    let mut out = Vec::with_capacity(sources.len());
+    let mut cursor = 0usize;
+    for (idx, src) in sources.iter().enumerate() {
+        let open_tag = format!("<p{idx}>");
+        let close_tag = format!("</p{idx}>");
+        let rel_open = cleaned_full[cursor..].find(&open_tag)?;
+        let body_start = cursor + rel_open + open_tag.len();
+        let rel_close = cleaned_full[body_start..].find(&close_tag)?;
+        let body_end = body_start + rel_close;
+        let body = cleaned_full[body_start..body_end].trim();
+        if body.is_empty() {
+            return None;
+        }
+        let poll = inspect_translation_pollution(family, src, body, body, norm_target, dnt_terms);
+        if poll.markers_corrupted || poll.meta_leaked || poll.excess_ja_cjk_residue {
+            return None;
+        }
+        out.push(body.to_string());
+        cursor = body_end + close_tag.len();
+    }
+    let extra_tag = format!("<p{}>", sources.len());
+    if cleaned_full[cursor..].contains(&extra_tag) {
+        return None;
+    }
+    Some(out)
+}
+
 pub fn clean_hy_mt2_output(raw: &str) -> String {
     clean_hy_mt2_output_for_source("", raw)
 }
@@ -14762,6 +14834,76 @@ mod tests {
             240
         );
         assert!(ModelFamily::HyMt3.capabilities().supports_kv_prefix_reuse);
+        assert!(!ModelFamily::Qwen35.capabilities().supports_kv_prefix_reuse);
+    }
+
+    #[test]
+    fn test_step3_short_paragraph_batching_and_kv_prefix_flags() {
+        let items = vec![
+            ("p0".into(), "Short line one.".into(), "paragraph".into()),
+            ("p1".into(), "Short [[0|line]] two.".into(), "paragraph".into()),
+            ("p2".into(), "Short [[img0]] three.".into(), "paragraph".into()),
+            ("h0".into(), "Section Heading".into(), "heading".into()),
+            ("p3".into(), "Another paragraph.".into(), "paragraph".into()),
+        ];
+        let packed = pack_short_paragraphs(&items);
+        assert_eq!(packed.len(), 3);
+        assert_eq!(packed[0].len(), 3);
+        assert_eq!(packed[1].len(), 1);
+        assert_eq!(packed[2].len(), 1);
+
+        let sources = vec![
+            "Short line one.".into(),
+            "Short [[0|line]] two.".into(),
+            "Short [[img0]] three.".into(),
+        ];
+        let ok = unpack_short_paragraph_batch(
+            &sources,
+            "<p0>짧은 줄 하나.</p0>\n<p1>짧은 [[0|줄]] 둘.</p1>\n<p2>짧은 [[img0]] 셋.</p2>",
+            "Korean",
+            ModelFamily::Gemma4,
+            &[],
+        );
+        assert_eq!(
+            ok.unwrap(),
+            vec![
+                "짧은 줄 하나.".to_string(),
+                "짧은 [[0|줄]] 둘.".to_string(),
+                "짧은 [[img0]] 셋.".to_string(),
+            ]
+        );
+        // Tag mismatch -> fallback (None)
+        assert!(unpack_short_paragraph_batch(
+            &sources,
+            "<p0>하나.</p0>\n<p2>셋.</p2>",
+            "Korean",
+            ModelFamily::Gemma4,
+            &[],
+        )
+        .is_none());
+        // Extra tag -> fallback (None)
+        assert!(unpack_short_paragraph_batch(
+            &sources,
+            "<p0>하나.</p0><p1>[[0|둘]].</p1><p2>[[img0]] 셋.</p2><p3>초과.</p3>",
+            "Korean",
+            ModelFamily::Gemma4,
+            &[],
+        )
+        .is_none());
+        // Dropped marker -> fallback (None)
+        assert!(unpack_short_paragraph_batch(
+            &sources,
+            "<p0>하나.</p0><p1>둘.</p1><p2>[[img0]] 셋.</p2>",
+            "Korean",
+            ModelFamily::Gemma4,
+            &[],
+        )
+        .is_none());
+
+        // KV prefix reuse capabilities per family
+        assert!(ModelFamily::HyMt2.capabilities().supports_kv_prefix_reuse);
+        assert!(ModelFamily::HyMt3.capabilities().supports_kv_prefix_reuse);
+        assert!(ModelFamily::Gemma4.capabilities().supports_kv_prefix_reuse);
         assert!(!ModelFamily::Qwen35.capabilities().supports_kv_prefix_reuse);
     }
 

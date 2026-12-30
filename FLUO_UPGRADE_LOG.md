@@ -136,3 +136,30 @@
 - 정적 C-ABI 심볼 교차검증: Swift → `fluo_ios_core.h` → `ios/rust-core/src/lib.rs` 10개 심볼 100% 일치 확인.
 - `ios/project.yml` SPM 문법 및 `.github/workflows/ios-build.yml` 경로 정합성 확인.
 - Mac/Xcode 미보유 환경이므로 실제 `xcodebuild` / `LiteRTLM` 링크 검증은 최종 체크리스트에 명시.
+
+---
+
+## Step 3: 체감 속도·발열 핵심 튜닝 (뷰포트 우선 지연 번역 + 스마트 배칭 + KV 프리픽스 + DOM 최소 갱신)
+
+### ① 핵심 변경점
+- **뷰포트 우선 지연 번역 (`tauri-app/src-tauri/src/content_extract.js`, `ios/FluoIOS/BrowserStore.swift`)**
+  - 기존 `window.__tbGetViewportOrder()` 유지(PC 100% 호환).
+  - 신규 `window.__tbGetViewportSlice(bufferScreens = 1.5)` 추가: 이미 번역된 형제 노드를 제외한 `{ seq, visibleKeys, bufferKeys, remainingCount }` 반환.
+  - 180ms 디바운스 `viewport-changed` 메시지를 실제 WKScriptMessageHandler(`fluoAction`)로 전송.
+  - iOS `BrowserStore`: 온디바이스 기본 모드에서 `visibleKeys` → `bufferKeys` (발열 `.serious`/`.critical` 시 1.5화면 → 0.5화면 축소)만 번역 후 즉시 `notifyBatchIdle()` 호출. 스크롤 시 이전 미시작 작업을 취소하고 새 화면을 우선 처리, 수동 전체 번역(`fullPageManual == true` / `forceRetranslate == true`)과 충돌 없음.
+- **스마트 단문 배칭 (`<p0>...</p0>`)**
+  - `tauri-app/src-tauri/src/hy_mt2.rs`: `pack_short_paragraphs`, `unpack_short_paragraph_batch` 추가 + 단위 테스트.
+  - `ios/FluoIOS/BrowserStore.swift`: LiteRT-LM 경로에서 2~4개 단문(`<= 95자`, 총 `<= 200자`, 마커 포함) 묶음 번역 후 태그 수/순서/마커 불일치 시 즉시 단일 문단 폴백.
+- **PC KV 캐시 프리픽스 재사용 제어 (`tauri-app/src-tauri/src/hy_mt2.rs`)**
+  - `ModelFamilyCapabilities.supports_kv_prefix_reuse` 도입 (`HyMt2`/`HyMt3`/`Gemma4`: `true`, `Qwen35`: `false`).
+  - `seq0` 부분 캐시 삭제(`clear_kv_cache_seq`) 재사용을 플래그로 게이트하고, 비호환 시 전체 클린 초기화 폴백.
+- **DOM 최소 갱신 (`tauri-app/src-tauri/src/inline_translate.js`)**
+  - `style.dataset.rbCssKey` 비교로 동일 스케일/줄간격 시 `style.textContent` 재할당 생략(전체 리플로우 방지).
+  - 배치 적용마다 전체 `querySelectorAll("[data-rb-inline-key]")` 스캔 대신 대상 `item.key` 및 `nextElementSibling`만 직접 조회.
+- **iOS 캐시 키 전수 연결 (`ios/FluoIOS/BrowserStore.swift`)**
+  - `edit`, `retranslateSingleParagraph`, `translateActiveTab` 내 모든 `cachedTranslation`/`storeCachedTranslation` 호출에 `modelId`, `runtimeId`, `glossaryHash` 명시 전달.
+
+### ② 빌드 / 테스트 결과
+- `tauri-app/src-tauri`: `cargo test --release --features vulkan,universal-cpu --lib` → **경고 0개**, **`97 passed; 0 failed; 2 ignored`** (`test_step3_short_paragraph_batching_and_kv_prefix_flags` 포함).
+- `ios/rust-core`: `cargo test --lib` → **경고 0개**, **`4 passed; 0 failed`**.
+- `tauri-app`: `npm.cmd run check` → **`0 errors and 0 warnings`**.

@@ -362,9 +362,68 @@
         ioLookahead?.observe(el);
       }
 
-      const onScrollOrResize = () => bump();
+      let vpNotifyTimer = null;
+      const notifyViewportChanged = () => {
+        if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.fluoAction) {
+          return;
+        }
+        if (vpNotifyTimer) clearTimeout(vpNotifyTimer);
+        vpNotifyTimer = setTimeout(() => {
+          vpNotifyTimer = null;
+          try {
+            window.webkit.messageHandlers.fluoAction.postMessage({
+              type: "viewport-changed",
+              seq: window.__tbViewportSeq || 0,
+            });
+          } catch (_) {}
+        }, 180);
+      };
+
+      const onScrollOrResize = () => {
+        bump();
+        notifyViewportChanged();
+      };
       window.addEventListener("scroll", onScrollOrResize, { passive: true });
       window.addEventListener("resize", onScrollOrResize, { passive: true });
+
+      const isAlreadyTranslated = (el, key) => {
+        const next = el.nextElementSibling;
+        if (next && next.getAttribute("data-rb-inline-translation-for") === key) {
+          return true;
+        }
+        if (el.querySelector && el.querySelector("[data-rb-inline-translation-for]")) {
+          return true;
+        }
+        return false;
+      };
+
+      window.__tbGetViewportSlice = (bufferScreens = 1.5) => {
+        const vh = window.innerHeight || 900;
+        const bufPx = vh * Math.max(0.2, Number(bufferScreens) || 1.5);
+        const visible = [];
+        const buffer = [];
+        let remaining = 0;
+        for (const el of collectMarked()) {
+          const key = el.getAttribute("data-rb-inline-key");
+          if (!key || isAlreadyTranslated(el, key)) continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.bottom >= 0 && rect.top <= vh) {
+            visible.push({ key, top: rect.top });
+          } else if (rect.top > vh && rect.top <= vh + bufPx) {
+            buffer.push({ key, top: rect.top });
+          } else {
+            remaining++;
+          }
+        }
+        visible.sort((a, b) => a.top - b.top);
+        buffer.sort((a, b) => a.top - b.top);
+        return {
+          seq: window.__tbViewportSeq || 0,
+          visibleKeys: visible.map((x) => x.key),
+          bufferKeys: buffer.map((x) => x.key),
+          remainingCount: remaining,
+        };
+      };
 
       window.__tbGetViewportOrder = () => {
         const vh = window.innerHeight || 900;
@@ -395,6 +454,10 @@
       };
 
       window.__tbDisconnectViewport = () => {
+        if (vpNotifyTimer) {
+          clearTimeout(vpNotifyTimer);
+          vpNotifyTimer = null;
+        }
         ioVisible?.disconnect();
         ioLookahead?.disconnect();
         window.removeEventListener("scroll", onScrollOrResize);

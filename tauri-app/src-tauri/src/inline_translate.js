@@ -72,20 +72,22 @@
       `#rb-inline-editor .rb-liquid-btn.primary{background:var(--rb-accent,#684cff)!important;color:#fff!important}`
     );
   }
-  style.textContent = buildInlineCss(scale, lh);
+  const cssKey = `${scale.toFixed(2)}:${lh.toFixed(2)}`;
+  if (style.dataset.rbCssKey !== cssKey) {
+    style.textContent = buildInlineCss(scale, lh);
+    style.dataset.rbCssKey = cssKey;
+  }
   window.__tbUpdateInlineStyle = (nextScale, nextLh) => {
     const s = Number.isFinite(nextScale) && nextScale > 0.5 ? nextScale : scale;
     const l = Number.isFinite(nextLh) && nextLh > 1.0 ? nextLh : lh;
     const el = document.getElementById("rb-inline-style");
-    if (el) el.textContent = buildInlineCss(s, l);
+    const nextKey = `${s.toFixed(2)}:${l.toFixed(2)}`;
+    if (el && el.dataset.rbCssKey !== nextKey) {
+      el.textContent = buildInlineCss(s, l);
+      el.dataset.rbCssKey = nextKey;
+    }
   };
 
-  const originals = new Map(
-    [...document.querySelectorAll("[data-rb-inline-key]")].map((element) => [
-      element.getAttribute("data-rb-inline-key"),
-      element,
-    ]),
-  );
   let applied = 0;
 
   function wireClonedInteractive(clone, sourceEl) {
@@ -270,15 +272,17 @@
   }
 
   for (const item of items) {
-    const original = originals.get(item.key);
+    const safeKey = String(item.key).replace(/["\\]/g, "\\$&");
+    const original = document.querySelector(`[data-rb-inline-key="${safeKey}"]`);
     if (!original) continue;
 
-    let translated = [...document.querySelectorAll(
-      "[data-rb-inline-translation-for]",
-    )].find(
-      (element) =>
-        element.getAttribute("data-rb-inline-translation-for") === item.key,
-    );
+    let translated = null;
+    const nextEl = original.nextElementSibling;
+    if (nextEl && nextEl.getAttribute("data-rb-inline-translation-for") === item.key) {
+      translated = nextEl;
+    } else if (original.tagName === "TD" || original.tagName === "TH") {
+      translated = original.querySelector(`[data-rb-inline-translation-for="${safeKey}"]`);
+    }
     const bilingual = Boolean(bilingualAll) || original.hasAttribute("data-rb-bilingual");
     if (!translated) {
       const isTableCell = original.tagName === "TD" || original.tagName === "TH";

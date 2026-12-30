@@ -607,6 +607,10 @@ final class BrowserStore: ObservableObject {
     @Published var translationTotal = 0
     @Published var translationStatusText = ""
     @Published var translationError: String?
+    private var isManualFullPageTranslating = false
+    private var lazyViewportTask: Task<Void, Never>?
+    private var cachedExtractedSegments: [String: (key: String, text: String, kind: String)] = [:]
+    private var cachedExtractedTabId: String = ""
 
     @Published var closedTabs: [(url: String, title: String)] = []
 
@@ -805,11 +809,17 @@ final class BrowserStore: ObservableObject {
         case "edit":
             guard let translation = payload["translation"] as? String else { return }
             if !tab.isPrivate, let source = payload["source"] as? String, !source.isEmpty {
+                let modelId = activeModelId
+                let rtId = TranslationEngine.runtimeId(for: provider, modelId: modelId)
+                let gHash = TranslationEngine.glossaryHash(for: source, glossary: userData.glossary.filter(\.enabled))
                 TranslationEngine.shared.storeCachedTranslation(
                     translation,
                     for: source,
+                    modelId: modelId,
+                    runtimeId: rtId,
                     targetLanguage: targetLanguage,
-                    style: userData.style.rawValue
+                    style: userData.style.rawValue,
+                    glossaryHash: gHash
                 )
             }
         case "report-translation":
@@ -829,7 +839,11 @@ final class BrowserStore: ObservableObject {
             evaluateAutoTranslatePolicy(for: tab, detectedLang: lang)
         case "dynamic-blocks-added":
             if tab.displayMode != .original && !isTranslating {
-                translateActiveTab(bilingual: tab.displayMode == .bilingual)
+                translateActiveTab(bilingual: tab.displayMode == .bilingual, fullPageManual: false)
+            }
+        case "viewport-changed":
+            if tab.displayMode != .original && !isManualFullPageTranslating {
+                scheduleLazyViewportTranslation(for: tab)
             }
         default:
             break
@@ -2281,7 +2295,17 @@ final class BrowserStore: ObservableObject {
                     pageTitle: tabTitle
                 )
                 if !tab.isPrivate {
-                    TranslationEngine.shared.storeCachedTranslation(tr, for: source, targetLanguage: currentTarget, style: currentStyle)
+                    let rtId = TranslationEngine.runtimeId(for: currentProvider, modelId: currentModel)
+                    let gHash = TranslationEngine.glossaryHash(for: source, glossary: currentGlossary)
+                    TranslationEngine.shared.storeCachedTranslation(
+                        tr,
+                        for: source,
+                        modelId: currentModel,
+                        runtimeId: rtId,
+                        targetLanguage: currentTarget,
+                        style: currentStyle,
+                        glossaryHash: gHash
+                    )
                 }
                 await applyTranslatedSegments(
                     [(key: key, translation: tr)],
@@ -2298,7 +2322,35 @@ final class BrowserStore: ObservableObject {
         }
     }
 
-    func translateActiveTab(bilingual: Bool, forceRetranslate: Bool = false) {
+    private func lookaheadBufferScreens() -> Double {
+        let thermal = ProcessInfo.processInfo.thermalState
+        return (thermal == .serious || thermal == .critical) ? 0.5 : 1.5
+    }
+
+    private func scheduleLazyViewportTranslation(for tab: BrowserTab) {
+        guard provider == .hyMt2, !tab.isStartPage else { return }
+        lazyViewportTask?.cancel()
+        lazyViewportTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled,
+                  self.activeTab.id == tab.id,
+                  tab.displayMode != .original,
+                  !self.isManualFullPageTranslating else { return }
+            self.translateActiveTab(
+                bilingual: tab.displayMode == .bilingual,
+                forceRetranslate: false,
+                fullPageManual: false,
+                reuseExtractedDOM: true
+            )
+        }
+    }
+
+    func translateActiveTab(
+        bilingual: Bool,
+        forceRetranslate: Bool = false,
+        fullPageManual: Bool = false,
+        reuseExtractedDOM: Bool = false
+    ) {
         translationTask?.cancel()
         TranslationEngine.shared.cancelActiveInference()
         translationError = nil
@@ -2313,6 +2365,7 @@ final class BrowserStore: ObservableObject {
 
         let currentProvider = provider
         let currentModel = activeModelId
+        let currentRuntimeId = TranslationEngine.runtimeId(for: currentProvider, modelId: currentModel)
         let currentBase = openAiBaseUrl
         let currentTarget = targetLanguage
         let currentStyle = userData.style.rawValue
@@ -2320,6 +2373,17 @@ final class BrowserStore: ObservableObject {
         let currentFontScale = userData.fontScale
         let currentLineHeight = userData.lineHeight
         let currentUi = uiLang.rawValue
+        let isLazyViewportMode = (currentProvider == .hyMt2 && !forceRetranslate && !fullPageManual)
+        let preferFullPage = forceRetranslate || fullPageManual || currentProvider != .hyMt2
+        let isLiteRTModel = (currentRuntimeId == RuntimeKind.liteRTLM.rawValue)
+        let ctxLen = TranslationEngine.preferredContextLength(
+            for: isLiteRTModel ? .liteRTLM : .llamaCpp,
+            prefer2048On8GB: false
+        )
+        let bufferScreens = lookaheadBufferScreens()
+
+        isManualFullPageTranslating = (preferFullPage && !isLazyViewportMode)
+        TranslationEngine.shared.resetPageHistory(for: "\(tab.id)|\(tab.urlString)|\(currentModel)")
 
         translationTask = Task { @MainActor in
             isTranslating = true
@@ -2328,44 +2392,78 @@ final class BrowserStore: ObservableObject {
             translationStatusText = L10n.tr(uiLang, "tr.preparing")
             defer {
                 isTranslating = false
+                isManualFullPageTranslating = false
                 translationStatusText = ""
             }
 
             do {
-                let rawResult = try await tab.webView.evaluateJavaScript(extractJs)
-                guard let dict = rawResult as? [String: Any],
-                      let blocks = dict["blocks"] as? [[String: Any]] else {
-                    if let d = rawResult as? [String: Any], let jsErr = d["error"] as? String {
-                        translationError = jsErr
-                    } else {
-                        translationError = L10n.tr(uiLang, "tr.noBlocks")
+                var allSegmentMap: [String: (key: String, text: String, kind: String)] = [:]
+                var allOrdered: [(key: String, text: String, kind: String)] = []
+                if reuseExtractedDOM && cachedExtractedTabId == tab.id && !cachedExtractedSegments.isEmpty {
+                    allSegmentMap = cachedExtractedSegments
+                    allOrdered = Array(allSegmentMap.values)
+                } else {
+                    let rawResult = try await tab.webView.evaluateJavaScript(extractJs)
+                    guard let dict = rawResult as? [String: Any],
+                          let blocks = dict["blocks"] as? [[String: Any]] else {
+                        if let d = rawResult as? [String: Any], let jsErr = d["error"] as? String {
+                            translationError = jsErr
+                        } else {
+                            translationError = L10n.tr(uiLang, "tr.noBlocks")
+                        }
+                        return
                     }
-                    return
+                    allOrdered = blocks.compactMap { b in
+                        let kind = (b["kind"] as? String) ?? "paragraph"
+                        if kind == "code" { return nil }
+                        guard let k = (b["inlineKey"] as? String) ?? (b["key"] as? String),
+                              let t = b["text"] as? String, !t.isEmpty else { return nil }
+                        return (k, t, kind)
+                    }
+                    for item in allOrdered {
+                        allSegmentMap[item.key] = item
+                    }
+                    cachedExtractedTabId = tab.id
+                    cachedExtractedSegments = allSegmentMap
                 }
-                var segments: [(key: String, text: String)] = blocks.compactMap { b in
-                    if (b["kind"] as? String) == "code" { return nil }
-                    guard let k = (b["inlineKey"] as? String) ?? (b["key"] as? String),
-                          let t = b["text"] as? String, !t.isEmpty else { return nil }
-                    return (k, t)
-                }
-                guard !segments.isEmpty else {
+                guard !allOrdered.isEmpty else {
                     translationError = L10n.tr(uiLang, "tr.noBlocks")
                     return
                 }
 
-                // Reorder segments by viewport proximity so visible screen paragraphs translate first!
-                if let vpOrder = try? await tab.webView.evaluateJavaScript(
+                // Viewport-first ordering / slicing via __tbGetViewportSlice(bufferScreens)
+                var segments: [(key: String, text: String, kind: String)] = allOrdered
+                if let sliceDict = try? await tab.webView.evaluateJavaScript(
+                    "window.__tbGetViewportSlice ? window.__tbGetViewportSlice(\(String(format: "%.2f", bufferScreens))) : null"
+                ) as? [String: Any] {
+                    let visKeys = (sliceDict["visibleKeys"] as? [String]) ?? []
+                    let bufKeys = (sliceDict["bufferKeys"] as? [String]) ?? []
+                    if isLazyViewportMode {
+                        var selected: [(key: String, text: String, kind: String)] = []
+                        var seen = Set<String>()
+                        for k in (visKeys + bufKeys) {
+                            if let seg = allSegmentMap[k], seen.insert(k).inserted {
+                                selected.append(seg)
+                            }
+                        }
+                        segments = selected
+                        if segments.isEmpty {
+                            tab.displayMode = bilingual ? .bilingual : .inline
+                            return
+                        }
+                    } else {
+                        var rank: [String: Int] = [:]
+                        for (idx, k) in (visKeys + bufKeys).enumerated() {
+                            rank[k] = idx
+                        }
+                        segments.sort { (rank[$0.key] ?? Int.max) < (rank[$1.key] ?? Int.max) }
+                    }
+                } else if let vpOrder = try? await tab.webView.evaluateJavaScript(
                     "window.__tbGetViewportOrder ? (window.__tbGetViewportOrder().keys || []) : []"
                 ) as? [String], !vpOrder.isEmpty {
                     var rank: [String: Int] = [:]
-                    for (idx, k) in vpOrder.enumerated() {
-                        rank[k] = idx
-                    }
-                    segments.sort { a, b in
-                        let ra = rank[a.key] ?? Int.max
-                        let rb = rank[b.key] ?? Int.max
-                        return ra < rb
-                    }
+                    for (idx, k) in vpOrder.enumerated() { rank[k] = idx }
+                    segments.sort { (rank[$0.key] ?? Int.max) < (rank[$1.key] ?? Int.max) }
                 }
 
                 translationTotal = segments.count
@@ -2373,14 +2471,18 @@ final class BrowserStore: ObservableObject {
                 let uiJson = (try? JSONEncoder().encode(currentUi)).flatMap { String(data: $0, encoding: .utf8) } ?? "\"ko\""
 
                 // Pass 1: Immediately restore any cached segment translations in 0ms
-                var uncached: [(key: String, text: String)] = []
+                var uncached: [(key: String, text: String, kind: String)] = []
                 var cachedBatch: [(key: String, translation: String)] = []
                 for seg in segments {
+                    let gHash = TranslationEngine.glossaryHash(for: seg.text, glossary: currentGlossary)
                     if !forceRetranslate,
                        let hit = TranslationEngine.shared.cachedTranslation(
                         for: seg.text,
+                        modelId: currentModel,
+                        runtimeId: currentRuntimeId,
                         targetLanguage: currentTarget,
-                        style: currentStyle
+                        style: currentStyle,
+                        glossaryHash: gHash
                        ) {
                         cachedBatch.append((key: seg.key, translation: hit))
                     } else {
@@ -2400,7 +2502,7 @@ final class BrowserStore: ObservableObject {
                     translationDone += cachedBatch.count
                 }
 
-                // Pass 2: Translate uncached segments (Batched for Cloud, Viewport-streamed for On-Device Hy-MT2)
+                // Pass 2: Translate uncached segments (Batched for Cloud, Smart <p0> Batching for LiteRT-LM, Single for llama.cpp)
                 if currentProvider != .hyMt2 && uncached.count > 1 {
                     let batchSize = 6
                     var idx = 0
@@ -2422,11 +2524,15 @@ final class BrowserStore: ObservableObject {
                         for (offset, tr) in translatedList.enumerated() where offset < slice.count {
                             let item = slice[offset]
                             if !tab.isPrivate {
+                                let gHash = TranslationEngine.glossaryHash(for: item.text, glossary: currentGlossary)
                                 TranslationEngine.shared.storeCachedTranslation(
                                     tr,
                                     for: item.text,
+                                    modelId: currentModel,
+                                    runtimeId: currentRuntimeId,
                                     targetLanguage: currentTarget,
-                                    style: currentStyle
+                                    style: currentStyle,
+                                    glossaryHash: gHash
                                 )
                             }
                             pairs.append((key: item.key, translation: tr))
@@ -2445,73 +2551,137 @@ final class BrowserStore: ObservableObject {
                     }
                 } else {
                     var sessionTranslated: [String: String] = [:]
-                    for seg in uncached {
+                    let smartBatches = isLiteRTModel
+                        ? TranslationEngine.packShortParagraphBatches(items: uncached)
+                        : uncached.map { ([$0.key], [$0.text], false, $0.text) }
+                    for batch in smartBatches {
                         try Task.checkCancellation()
-                        let trimmedKey = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let dupHit = sessionTranslated[trimmedKey] {
-                            translationDone += 1
-                            await applyTranslatedSegments(
-                                [(key: seg.key, translation: dupHit)],
-                                on: tab,
-                                applyJs: applyJs,
-                                fontScale: currentFontScale,
-                                lineHeight: currentLineHeight,
-                                bilingual: bilingual,
-                                uiJson: uiJson
-                            )
-                            continue
+                        if ProcessInfo.processInfo.thermalState == .serious
+                            || ProcessInfo.processInfo.thermalState == .critical
+                        {
+                            try? await Task.sleep(nanoseconds: 200_000_000)
                         }
-                        do {
-                            let tr = try await TranslationEngine.shared.translateText(
-                                seg.text,
-                                provider: currentProvider,
+                        if batch.isBatch && batch.sources.count > 1 {
+                            if let unpacked = try? await TranslationEngine.shared.translatePackedBatchOnDevice(
+                                sources: batch.sources,
+                                packedText: batch.packedText,
                                 modelId: currentModel,
-                                baseUrl: currentBase,
                                 targetLanguage: currentTarget,
                                 style: currentStyle,
                                 glossary: currentGlossary,
-                                pageTitle: tab.title
-                            )
-                            sessionTranslated[trimmedKey] = tr
-                            if !tab.isPrivate {
-                                TranslationEngine.shared.storeCachedTranslation(
-                                    tr,
-                                    for: seg.text,
-                                    targetLanguage: currentTarget,
-                                    style: currentStyle
+                                pageTitle: tab.title,
+                                contextLength: ctxLen
+                            ), unpacked.count == batch.keys.count {
+                                var pairs: [(key: String, translation: String)] = []
+                                for idx in 0..<batch.keys.count {
+                                    let k = batch.keys[idx]
+                                    let src = batch.sources[idx]
+                                    let tr = unpacked[idx]
+                                    sessionTranslated[src.trimmingCharacters(in: .whitespacesAndNewlines)] = tr
+                                    if !tab.isPrivate {
+                                        let gHash = TranslationEngine.glossaryHash(for: src, glossary: currentGlossary)
+                                        TranslationEngine.shared.storeCachedTranslation(
+                                            tr,
+                                            for: src,
+                                            modelId: currentModel,
+                                            runtimeId: currentRuntimeId,
+                                            targetLanguage: currentTarget,
+                                            style: currentStyle,
+                                            glossaryHash: gHash
+                                        )
+                                    }
+                                    pairs.append((key: k, translation: tr))
+                                }
+                                translationDone += pairs.count
+                                await applyTranslatedSegments(
+                                    pairs,
+                                    on: tab,
+                                    applyJs: applyJs,
+                                    fontScale: currentFontScale,
+                                    lineHeight: currentLineHeight,
+                                    bilingual: bilingual,
+                                    uiJson: uiJson
                                 )
+                                continue
                             }
-                            translationDone += 1
-                            await applyTranslatedSegments(
-                                [(key: seg.key, translation: tr)],
-                                on: tab,
-                                applyJs: applyJs,
-                                fontScale: currentFontScale,
-                                lineHeight: currentLineHeight,
-                                bilingual: bilingual,
-                                uiJson: uiJson
-                            )
-                        } catch let ce as CancellationError {
-                            throw ce
-                        } catch {
-                            let nsErr = error as NSError
-                            let msg = error.localizedDescription.lowercased()
-                            if (nsErr.domain == "FluoInference" && (nsErr.code == -2 || nsErr.code == -4))
-                                || msg.contains("not installed")
-                                || msg.contains("no on-device model")
-                                || msg.contains("failed to load")
-                                || msg.contains("cancelled")
-                            {
-                                throw error
+                            // Tag count / marker mismatch -> immediate single-paragraph fallback
+                        }
+
+                        for idx in 0..<batch.keys.count {
+                            try Task.checkCancellation()
+                            let key = batch.keys[idx]
+                            let text = batch.sources[idx]
+                            let trimmedKey = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let dupHit = sessionTranslated[trimmedKey] {
+                                translationDone += 1
+                                await applyTranslatedSegments(
+                                    [(key: key, translation: dupHit)],
+                                    on: tab,
+                                    applyJs: applyJs,
+                                    fontScale: currentFontScale,
+                                    lineHeight: currentLineHeight,
+                                    bilingual: bilingual,
+                                    uiJson: uiJson
+                                )
+                                continue
                             }
-                            translationDone += 1
+                            do {
+                                let tr = try await TranslationEngine.shared.translateText(
+                                    text,
+                                    provider: currentProvider,
+                                    modelId: currentModel,
+                                    baseUrl: currentBase,
+                                    targetLanguage: currentTarget,
+                                    style: currentStyle,
+                                    glossary: currentGlossary,
+                                    pageTitle: tab.title
+                                )
+                                sessionTranslated[trimmedKey] = tr
+                                if !tab.isPrivate {
+                                    let gHash = TranslationEngine.glossaryHash(for: text, glossary: currentGlossary)
+                                    TranslationEngine.shared.storeCachedTranslation(
+                                        tr,
+                                        for: text,
+                                        modelId: currentModel,
+                                        runtimeId: currentRuntimeId,
+                                        targetLanguage: currentTarget,
+                                        style: currentStyle,
+                                        glossaryHash: gHash
+                                    )
+                                }
+                                translationDone += 1
+                                await applyTranslatedSegments(
+                                    [(key: key, translation: tr)],
+                                    on: tab,
+                                    applyJs: applyJs,
+                                    fontScale: currentFontScale,
+                                    lineHeight: currentLineHeight,
+                                    bilingual: bilingual,
+                                    uiJson: uiJson
+                                )
+                            } catch let ce as CancellationError {
+                                throw ce
+                            } catch {
+                                let nsErr = error as NSError
+                                let msg = error.localizedDescription.lowercased()
+                                if (nsErr.domain == "FluoInference" && (nsErr.code == -2 || nsErr.code == -4))
+                                    || msg.contains("not installed")
+                                    || msg.contains("no on-device model")
+                                    || msg.contains("failed to load")
+                                    || msg.contains("cancelled")
+                                {
+                                    throw error
+                                }
+                                translationDone += 1
+                            }
                         }
                     }
+                    await TranslationEngine.shared.notifyBatchIdle()
                 }
 
                 tab.displayMode = bilingual ? .bilingual : .inline
                 _ = try? await tab.webView.evaluateJavaScript("window.__fluoSetDynamicObserver && window.__fluoSetDynamicObserver(true);")
-                if !tab.isPrivate {
+                if !tab.isPrivate && !reuseExtractedDOM {
                     userData.translationHistory.insert(
                         TranslationHistoryEntry(
                             id: UUID().uuidString,
