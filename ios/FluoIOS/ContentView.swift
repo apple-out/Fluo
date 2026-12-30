@@ -504,6 +504,13 @@ struct ContentView: View {
             .animation(.interactiveSpring(response: 0.24, dampingFraction: 0.86), value: isEditingURL)
             .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.88), value: store.isDockCollapsed)
         }
+        .overlay(alignment: .topTrailing) {
+            if store.userData.showTelemetryHUD {
+                TelemetryHUDOverlay()
+                    .padding(.top, 56)
+                    .padding(.trailing, 10)
+            }
+        }
         .preferredColorScheme(resolvedColorScheme)
         .onAppear {
             syncDraftFromActiveTab()

@@ -189,6 +189,8 @@ struct FluoUserDataSnapshot: Codable {
     var autoTranslateHosts: [String] = []
     var neverTranslateHosts: [String] = []
     var disableUpdatePopup: Bool = false
+    var showTelemetryHUD: Bool = false
+    var prefer2048ContextOn8GB: Bool = false
 
     init() {}
 
@@ -230,6 +232,8 @@ struct FluoUserDataSnapshot: Codable {
         autoTranslateHosts = try c.decodeIfPresent([String].self, forKey: .autoTranslateHosts) ?? []
         neverTranslateHosts = try c.decodeIfPresent([String].self, forKey: .neverTranslateHosts) ?? []
         disableUpdatePopup = try c.decodeIfPresent(Bool.self, forKey: .disableUpdatePopup) ?? false
+        showTelemetryHUD = try c.decodeIfPresent(Bool.self, forKey: .showTelemetryHUD) ?? false
+        prefer2048ContextOn8GB = try c.decodeIfPresent(Bool.self, forKey: .prefer2048ContextOn8GB) ?? false
     }
 
     func exportJSONString() -> String? {

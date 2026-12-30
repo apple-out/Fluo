@@ -163,3 +163,72 @@
 - `tauri-app/src-tauri`: `cargo test --release --features vulkan,universal-cpu --lib` → **경고 0개**, **`97 passed; 0 failed; 2 ignored`** (`test_step3_short_paragraph_batching_and_kv_prefix_flags` 포함).
 - `ios/rust-core`: `cargo test --lib` → **경고 0개**, **`4 passed; 0 failed`**.
 - `tauri-app`: `npm.cmd run check` → **`0 errors and 0 warnings`**.
+
+---
+
+## Step 4: 실사용 안정화 & 실기 평가용 텔레메트리 HUD
+
+### ① 핵심 변경점
+- **실기 평가용 텔레메트리 & HUD (`ios/FluoIOS/Runtime/TranslationTelemetry.swift`)**
+  - 기록 항목: 활성 런타임·모델 ID·`n_ctx`, 모델 로드 시간(s), 첫 화면(뷰포트) 완료 시간(s), 평균 디코딩 속도(tok/s), 현재/피크 `phys_footprint` MB (Mach `task_vm_info`), `os_proc_available_memory` MB (iOS), `thermalState` 현재값 및 변화 이력(`nominal` → `fair` → `serious` → `critical`), 배치 성공률·단문 폴백 횟수·캐시 적중률.
+  - `TelemetryHUDOverlay`: 접기/펼치기 가능한 반투명 미니 오버레이 + 원탭 `Copy` / `Reset` 버튼.
+  - `exportReportString()`: 클립보드 붙여넣기용 텍스트 리포트 생성.
+- **설정 연동 및 UI (`DataStore.swift`, `FeatureSheets.swift`, `ContentView.swift`)**
+  - `FluoUserDataSnapshot`에 `showTelemetryHUD: Bool = false`, `prefer2048ContextOn8GB: Bool = false` 추가(하위 호환 `decodeIfPresent`).
+  - 설정 화면에 `실기 평가 & 텔레메트리 (Telemetry)` 섹션 추가(HUD 토글, 8GB+ `n_ctx 2048` 토글, 리포트 복사, 초기화).
+  - `TranslateSheet`에 수동 `전체 페이지 순차 번역 실행` 보조 버튼 추가(기본 인라인/이중언어는 빠른 뷰포트 우선 지연 모드 유지).
+- **모바일 실사용 안정성 가드 (`FluoIOSApp.swift`, `BrowserStore.swift`, `TranslationEngine.swift`)**
+  - 백그라운드 전환(`scenePhase == .background`): 지연/진행 중 번역 큐 일시정지 + 활성 탭 ID 기억 + 안전 언로드(`markForAutoReload: true`), 복귀 시(`.active`) 지연 번역 자동 재개.
+  - 메모리 경고(`UIApplication.didReceiveMemoryWarningNotification`): 대기 큐 즉시 중단 + 인메모리 캐시 정리(`pruneMemoryCache`) + 비활성 탭 슬립(`keepCount: 1`) + 유휴 또는 `availableMemoryMB < 350` 시 안전 언로드.
+  - 발열 스로틀(`thermalState >= .serious`): 배치 간 `200ms` 쿨다운 + 선행 버퍼 축소(`1.5` 화면 → `0.5` 화면).
+
+### ② 최종 회귀 검증 결과
+- `ios/rust-core`: `cargo check` 통과 + `cargo test --lib` **`4 passed; 0 failed`** (경고 0개).
+- `ios/rust-core/src/lib.rs`: `rustfmt --check --edition 2021` 종료 코드 `0`, Edition 2024 문법(`&& let`, `is_none_or`, `is_some_and`) `0 matches`.
+- `tauri-app/src-tauri`: `cargo test --release --features vulkan,universal-cpu --lib` **`97 passed; 0 failed; 2 ignored`** (경고 0개).
+- `tauri-app`: `npm.cmd run check` (**`0 errors and 0 warnings`**), `npm.cmd run build` (프로덕션 정적 번들 빌드 성공).
+- 정적 Swift / C-ABI 감사: `ios/FluoIOS` Swift **18개 파일 중괄호 밸런스 100% 일치**, `fluo_ios_core.h` ↔ `ios/rust-core/src/lib.rs` **11개 C-ABI 심볼 누락 0건**, `FeatureSheets.swift` 전체 번역 버튼 중복 삽입 정리 완료(정확히 1개).
+- 자가 수정 이력:
+  - `ios/rust-core` 초기 `cargo check` 실패 원인(`Step 0`에서 잘못된 Ninja 경로로 캐시된 `llama-cpp-sys-2-7ef2214121774515`) 제거 후 재실행 통과.
+  - `FeatureSheets.swift`의 `if !store.currentHost.isEmpty {` 다중 매칭으로 생긴 중복 버튼 4건 즉시 제거 및 `1개` 확인.
+
+---
+
+## 최종 요약 (Final Summary)
+- **캐시 오염 차단**: PC & iOS 모두 `model_id` + `runtime_id` + `prompt_version` + `source_lang` + `target_lang` + `style` + `glossary_hash` 반영.
+- **웹소설 실기 결함 해결**: `Gemma 4` 어조/고유명사/순수 출력 프롬프트, `Qwen 3.5` XML 격리 + `<think>\n\n</think>\n` 프리필 + 메타 유출 감지, `Hy-MT3` `temp=0.1` + 줄 수 불일치 분할 폴백, 일본어/한자 잔존 가드(DNT 면제), `[Background Information]` 클린 적재 + 토큰 캡핑(모바일 120 / PC 200).
+- **iOS 런타임 전환 준비 완료**: `TranslationRuntime` 프로토콜 뒤로 `LiteRTLMRuntime` (`Gemma 4 E2B`, GPU, thinking OFF, 영구 캐시), `LlamaCppRuntime`, `CoreMLANERuntime` (Plan B 스텁) 완전 분리. HTTP `Range` 이어받기 + SHA-256 검증 다운로더 탑재.
+- **체감 속도·발열 튜닝**: `__tbGetViewportSlice` 기반 뷰포트 우선 지연 큐, `<p0>...</p0>` 단문 배칭 및 자동 폴백, `inline_translate.js` 최소 DOM 갱신, PC KV 프리픽스 재사용 플래그 제어.
+- **관측 가능성 & 안정성**: 실시간 텔레메트리 HUD + 클립보드 리포트 + 백그라운드/메모리 경고/발열 가드 적용.
+
+## 커밋 목록 (`git log main..HEAD --oneline`)
+- `ee08785` `chore(step-0): initialize upgrade branch and record Step 0 audit`
+- `21ad502` `fix(step-1): harden cache keys, family adapters, pollution guards, and iOS C-ABI`
+- `ca6a0d5` `feat(step-2): add iOS TranslationRuntime abstraction, LiteRT-LM Gemma 4 runtime, and Range downloader`
+- `126c876` `perf(step-3): add viewport-first lazy queue, short-paragraph batching, minimal DOM updates, and KV prefix guard`
+- *(Step 4 커밋: `feat(step-4): add telemetry HUD, thermal/memory guards, and final upgrade report`)*
+
+## Mac / Xcode & iPhone 실기 테스트 체크리스트
+1. Mac(Xcode 26+)에서 `cd ios && xcodegen generate` 실행 후 `LiteRTLM` SPM `v0.21.0` 자동 해석 및 `CLiteRTLM.xcframework` 링크 확인.
+2. `ios/rust-core` `cargo build --release --target aarch64-apple-ios --features metal` 빌드 성공 및 `libfluo_ios_core.a` 링크 확인.
+3. `TranslationEngine.swift`, `LiteRTLMRuntime.swift`, `TranslationTelemetry.swift`(`os_proc_available_memory`, `task_vm_info`) Swift 5.9 컴파일 오류/경고 0건 확인.
+4. 실기에서 **Gemma 4 E2B (`gemma-4-E2B-it.litertlm`)** 다운로드(중간 취소 → `이어받기` HTTP Range 동작 포함) 및 SHA-256 통과 확인.
+5. 설정에서 **실시간 텔레메트리 HUD** 활성화 후 일본어 웹소설 페이지에서 10분 연속 스크롤 테스트:
+   - `Thinking` / `<thought>` / 메타 헤더 유출 0건
+   - 인라인 링크(`[[0|...]]`) 및 이미지(`[[img0]]`) 원형 보존
+   - 대화문 존댓말/반말 일관성 및 고유명사 표기 일관성
+   - `LiteRT-LM (GPU)` vs `llama.cpp (Metal)` (`Hy-MT2` / `Hy-MT3`) A/B 리포트 복사 저장.
+
+## Core ML ANE (`CoreMLANERuntime`, Plan B) 전환 판단 기준표
+
+| 지표 | 합격 (LiteRT-LM GPU 유지) | 주의 (추가 튜닝) | **Plan B 전환 트리거 (Core ML ANE)** |
+| :--- | :--- | :--- | :--- |
+| **첫 화면(뷰포트) 완료 시간** | `<= 3.5 s` | `3.5 ~ 6.0 s` | **`> 6.0 s`** |
+| **평균 디코딩 속도 (8GB iPhone)** | `>= 25 tok/s` | `14 ~ 25 tok/s` | **`< 14 tok/s`** |
+| **피크 메모리 (`phys_footprint`)** | `<= 1,850 MB` | `1,850 ~ 2,200 MB` | **`> 2,200 MB`** |
+| **최소 가용 메모리 (`os_proc_available_memory`)** | `>= 350 MB` | `200 ~ 350 MB` | **`< 200 MB`** |
+| **10분 연속 열람 시 발열 (`thermalState`)** | `nominal` ~ `fair` | 간헐적 `serious` | **`serious` 지속 / `critical` 도달** |
+| **5회 탭 전환 · 백그라운드 복귀 안정성** | Jetsam 종료 `0회` | 메모리 경고 빈발 | **Jetsam 종료 `>= 1회`** |
+| **단문 배치 성공률** | `>= 85%` | `65 ~ 85%` | **`< 65%` (배치 비활성 권장)** |
+
+> **참고**: 상류 `google-ai-edge/LiteRT-LM` iOS Swift SDK에 `Backend.npu`가 정식 노출되면 `CoreMLANERuntime` 별도 포팅 전에 `LiteRTLMRuntime`에서 `gemma-4-E2B-it_coreai_4k.litertlm` + `.npu` 경로를 먼저 비교 평가할 것.

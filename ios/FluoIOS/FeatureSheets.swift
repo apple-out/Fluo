@@ -355,6 +355,25 @@ struct TranslateSheet: View {
                             }
                         }
 
+                        if store.provider == .hyMt2 {
+                            Button {
+                                dismissAndRun {
+                                    store.translateActiveTab(
+                                        bilingual: store.activeTab.displayMode == .bilingual,
+                                        forceRetranslate: false,
+                                        fullPageManual: true
+                                    )
+                                }
+                            } label: {
+                                Label("전체 페이지 순차 번역 실행", systemImage: "doc.text.magnifyingglass")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(FluoThemeTokens.indigo)
+                        }
+
                         if !store.currentHost.isEmpty {
                             HStack(spacing: 10) {
                                 SpatialIconMedallion(icon: "globe.badge.chevron.backward", tint: FluoThemeTokens.indigo, size: 32)
@@ -2736,6 +2755,30 @@ struct SettingsSheet: View {
                     }
                     .listRowBackground(Color.white.opacity(0.08))
                 }
+
+                Section("실기 평가 & 텔레메트리 (Telemetry)") {
+                    Toggle("실시간 텔레메트리 HUD 표시", isOn: $store.userData.showTelemetryHUD)
+                        .onChange(of: store.userData.showTelemetryHUD) { _ in
+                            store.savePreferences()
+                        }
+                    if !ModelCatalog.isSixGBOrLessDevice {
+                        Toggle("8GB+ 기기 컨텍스트 확장 (n_ctx 2048)", isOn: $store.userData.prefer2048ContextOn8GB)
+                            .onChange(of: store.userData.prefer2048ContextOn8GB) { _ in
+                                store.savePreferences()
+                            }
+                    }
+                    Button {
+                        UIPasteboard.general.string = TranslationTelemetry.shared.exportReportString()
+                    } label: {
+                        Label("벤치마크 결과 클립보드 복사", systemImage: "doc.on.clipboard")
+                    }
+                    Button(role: .destructive) {
+                        TranslationTelemetry.shared.resetSessionMetrics()
+                    } label: {
+                        Label("텔레메트리 초기화", systemImage: "arrow.counterclockwise")
+                    }
+                }
+                .listRowBackground(Color.white.opacity(0.08))
 
                 Section(t("set.backupSection")) {
                     if let json = store.userData.exportJSONString() {

@@ -10,19 +10,16 @@ struct FluoIOSApp: App {
             ContentView(store: store)
                 .onChange(of: scenePhase) { phase in
                     if phase == .background {
-                        store.cancelTranslation()
+                        store.pauseTranslationForBackground()
                         store.persistUserData()
-                        // Release GGUF / Metal RAM buffers immediately to avoid iOS Jetsam kills.
-                        TranslationEngine.shared.unloadOnDeviceModel()
                     } else if phase == .inactive {
                         store.persistUserData()
+                    } else if phase == .active {
+                        store.resumePausedTranslationIfNeeded()
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-                    store.sleepInactiveTabs(keepCount: 2)
-                    if !store.isTranslating {
-                        TranslationEngine.shared.unloadOnDeviceModel()
-                    }
+                    store.handleMemoryWarning()
                 }
         }
     }

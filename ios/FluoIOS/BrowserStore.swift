@@ -609,6 +609,7 @@ final class BrowserStore: ObservableObject {
     @Published var translationError: String?
     private var isManualFullPageTranslating = false
     private var lazyViewportTask: Task<Void, Never>?
+    private var pausedLazyTabId: String?
     private var cachedExtractedSegments: [String: (key: String, text: String, kind: String)] = [:]
     private var cachedExtractedTabId: String = ""
 
@@ -2221,10 +2222,42 @@ final class BrowserStore: ObservableObject {
     // MARK: - Inline Page Translation, Single-Paragraph Retranslate & Cancel
 
     func cancelTranslation() {
+        lazyViewportTask?.cancel()
         translationTask?.cancel()
         TranslationEngine.shared.cancelActiveInference()
         isTranslating = false
+        isManualFullPageTranslating = false
         translationStatusText = ""
+    }
+
+    func pauseTranslationForBackground() {
+        pausedLazyTabId = (activeTab.displayMode != .original) ? activeTab.id : nil
+        cancelTranslation()
+        TranslationEngine.shared.unloadOnDeviceModel(markForAutoReload: true)
+    }
+
+    func resumePausedTranslationIfNeeded() {
+        guard let tabId = pausedLazyTabId,
+              activeTab.id == tabId,
+              activeTab.displayMode != .original else {
+            pausedLazyTabId = nil
+            return
+        }
+        pausedLazyTabId = nil
+        scheduleLazyViewportTranslation(for: activeTab)
+    }
+
+    func handleMemoryWarning() {
+        lazyViewportTask?.cancel()
+        TranslationEngine.shared.pruneMemoryCache()
+        sleepInactiveTabs(keepCount: 1)
+        let mem = TranslationTelemetry.sampleMemoryMB()
+        TranslationTelemetry.shared.refreshMemorySample()
+        if !isTranslating || (mem.availMB > 0 && mem.availMB < 350) {
+            pausedLazyTabId = (activeTab.displayMode != .original) ? activeTab.id : nil
+            cancelTranslation()
+            TranslationEngine.shared.unloadOnDeviceModel(markForAutoReload: true)
+        }
     }
 
     func restoreOriginal() {
@@ -2376,11 +2409,14 @@ final class BrowserStore: ObservableObject {
         let isLazyViewportMode = (currentProvider == .hyMt2 && !forceRetranslate && !fullPageManual)
         let preferFullPage = forceRetranslate || fullPageManual || currentProvider != .hyMt2
         let isLiteRTModel = (currentRuntimeId == RuntimeKind.liteRTLM.rawValue)
+        let prefer2048 = userData.prefer2048ContextOn8GB
         let ctxLen = TranslationEngine.preferredContextLength(
             for: isLiteRTModel ? .liteRTLM : .llamaCpp,
-            prefer2048On8GB: false
+            prefer2048On8GB: prefer2048
         )
         let bufferScreens = lookaheadBufferScreens()
+        let runStart = CFAbsoluteTimeGetCurrent()
+        var firstViewportRecorded = false
 
         isManualFullPageTranslating = (preferFullPage && !isLazyViewportMode)
         TranslationEngine.shared.resetPageHistory(for: "\(tab.id)|\(tab.urlString)|\(currentModel)")
@@ -2433,11 +2469,13 @@ final class BrowserStore: ObservableObject {
 
                 // Viewport-first ordering / slicing via __tbGetViewportSlice(bufferScreens)
                 var segments: [(key: String, text: String, kind: String)] = allOrdered
+                var visibleKeySet = Set<String>()
                 if let sliceDict = try? await tab.webView.evaluateJavaScript(
                     "window.__tbGetViewportSlice ? window.__tbGetViewportSlice(\(String(format: "%.2f", bufferScreens))) : null"
                 ) as? [String: Any] {
                     let visKeys = (sliceDict["visibleKeys"] as? [String]) ?? []
                     let bufKeys = (sliceDict["bufferKeys"] as? [String]) ?? []
+                    visibleKeySet = Set(visKeys)
                     if isLazyViewportMode {
                         var selected: [(key: String, text: String, kind: String)] = []
                         var seen = Set<String>()
@@ -2572,6 +2610,7 @@ final class BrowserStore: ObservableObject {
                                 pageTitle: tab.title,
                                 contextLength: ctxLen
                             ), unpacked.count == batch.keys.count {
+                                TranslationTelemetry.shared.recordBatchAttempt(succeeded: true)
                                 var pairs: [(key: String, translation: String)] = []
                                 for idx in 0..<batch.keys.count {
                                     let k = batch.keys[idx]
@@ -2591,6 +2630,7 @@ final class BrowserStore: ObservableObject {
                                         )
                                     }
                                     pairs.append((key: k, translation: tr))
+                                    visibleKeySet.remove(k)
                                 }
                                 translationDone += pairs.count
                                 await applyTranslatedSegments(
@@ -2602,8 +2642,13 @@ final class BrowserStore: ObservableObject {
                                     bilingual: bilingual,
                                     uiJson: uiJson
                                 )
+                                if !firstViewportRecorded && visibleKeySet.isEmpty {
+                                    firstViewportRecorded = true
+                                    TranslationTelemetry.shared.recordFirstViewport(elapsedSec: CFAbsoluteTimeGetCurrent() - runStart)
+                                }
                                 continue
                             }
+                            TranslationTelemetry.shared.recordBatchAttempt(succeeded: false)
                             // Tag count / marker mismatch -> immediate single-paragraph fallback
                         }
 
@@ -2634,7 +2679,8 @@ final class BrowserStore: ObservableObject {
                                     targetLanguage: currentTarget,
                                     style: currentStyle,
                                     glossary: currentGlossary,
-                                    pageTitle: tab.title
+                                    pageTitle: tab.title,
+                                    prefer2048On8GB: prefer2048
                                 )
                                 sessionTranslated[trimmedKey] = tr
                                 if !tab.isPrivate {
@@ -2650,6 +2696,7 @@ final class BrowserStore: ObservableObject {
                                     )
                                 }
                                 translationDone += 1
+                                visibleKeySet.remove(key)
                                 await applyTranslatedSegments(
                                     [(key: key, translation: tr)],
                                     on: tab,
@@ -2659,6 +2706,11 @@ final class BrowserStore: ObservableObject {
                                     bilingual: bilingual,
                                     uiJson: uiJson
                                 )
+                                if !firstViewportRecorded && visibleKeySet.isEmpty {
+                                    firstViewportRecorded = true
+                                    TranslationTelemetry.shared.recordFirstViewport(elapsedSec: CFAbsoluteTimeGetCurrent() - runStart)
+                                }
+                                TranslationTelemetry.shared.refreshMemorySample()
                             } catch let ce as CancellationError {
                                 throw ce
                             } catch {

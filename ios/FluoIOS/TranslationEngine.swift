@@ -158,9 +158,13 @@ final class TranslationEngine {
             glossaryHash: glossaryHash
         )
         cacheLock.lock()
-        defer { cacheLock.unlock() }
         ensureCacheLoadedLocked()
-        return memoryCache[key]
+        let hit = memoryCache[key]
+        cacheLock.unlock()
+        Task { @MainActor in
+            TranslationTelemetry.shared.recordCacheLookup(hit: hit != nil)
+        }
+        return hit
     }
 
     func storeCachedTranslation(
@@ -298,7 +302,9 @@ final class TranslationEngine {
         activeRuntimeKind = nil
         runtimeLock.unlock()
 
+        let loadStart = CFAbsoluteTimeGetCurrent()
         try await target.load(modelURL: path, contextLength: contextLength)
+        let loadElapsed = CFAbsoluteTimeGetCurrent() - loadStart
         runtimeLock.lock()
         activeRuntime = target
         activeLocalModelPath = path
@@ -306,6 +312,16 @@ final class TranslationEngine {
         activeContextLength = contextLength
         needsAutoReloadAfterMemoryWarning = false
         runtimeLock.unlock()
+        let rtDisplay = runtimeKind.displayName
+        let modelName = path.lastPathComponent
+        await MainActor.run {
+            TranslationTelemetry.shared.recordModelLoaded(
+                runtime: rtDisplay,
+                modelId: modelName,
+                contextLength: contextLength,
+                loadTimeSec: loadElapsed
+            )
+        }
         return target
     }
 
@@ -553,6 +569,10 @@ final class TranslationEngine {
             options: options,
             onToken: nil
         )
+        let decodeStats = (liteRTRuntime.lastDecodeTokens, liteRTRuntime.lastDecodeSeconds)
+        await MainActor.run {
+            TranslationTelemetry.shared.recordDecode(tokens: decodeStats.0, seconds: decodeStats.1)
+        }
         let postPayload: [String: Any] = [
             "source": source,
             "raw_output": rawOut,
@@ -653,6 +673,10 @@ final class TranslationEngine {
             options: options,
             onToken: nil
         )
+        let decodeStats = (liteRTRuntime.lastDecodeTokens, liteRTRuntime.lastDecodeSeconds)
+        await MainActor.run {
+            TranslationTelemetry.shared.recordDecode(tokens: decodeStats.0, seconds: decodeStats.1)
+        }
         return Self.unpackShortParagraphBatch(
             sources: sources,
             rawOutput: rawOut,
