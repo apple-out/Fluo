@@ -69,3 +69,37 @@
 ### ④ 복귀 후 확인 포인트
 - `git log main..HEAD --oneline`으로 Step 0~4 커밋 검토 가능.
 - 실제 `LiteRT-LM` SPM 링크 및 GPU/발열/메모리 측정은 Mac/Xcode + iPhone 실기에서 진행 필요.
+
+---
+
+## Step 1: 공용 번역 코어 버그 수정 & 모델 패밀리별 실전 튜닝 (Rust PC + iOS)
+
+### ① 핵심 변경점
+- **캐시 키 오염 차단 (PC & iOS 공통)**
+  - `tauri-app/src-tauri/src/text.rs`: `detect_source_lang_tag()` 및 `cache_key_v2(source_hash, runtime_id, model_id, prompt_version, source_lang, target_language, style, glossary_hash)` 추가 (`PROMPT_VERSION = "v15"`).
+  - `tauri-app/src-tauri/src/lib.rs`, `browser.rs`: `scoped_page_style_key()`로 `page_translations` 탭 복원 키에도 `provider | model_id | prompt_version` 포함.
+  - `ios/rust-core/src/lib.rs`: 순수 Rust FIPS-180-4 SHA-256(`sha256_hex_ios`), `IOS_PROMPT_VERSION = "fluo-ios-v15"`, `build_ios_cache_key(...)` 구현.
+- **`[Background Information]` 오염 방지 및 캡핑**
+  - 재시도/오염/품질 결함 판정 결과는 히스토리에 적재하지 않도록 가드(`!retried && !pollution.needs_retry() && !quality.has_any_defect()`).
+  - 토큰 캡핑: 모바일(`ios/rust-core`) 최근 1~2문장 / **120토큰 이내**, PC(`hy_mt2.rs`) 최근 2~3문장 / **200토큰 이내**.
+  - `Topic:`에 장르/배경 참고 힌트 전용(제목 단어로 본문 치환 금지) 명시.
+- **모델 패밀리 어댑터 튜닝 (`HyMt2`, `HyMt3`, `Qwen35`, `Gemma4`)**
+  - `Gemma 4`: 시스템 프롬프트에 순수 번역문 전용, 대화문 존댓말/반말 어조 일관성, 고유명사/인명 표기 일관성 규칙 고정 (`temp=0.15, top_p=0.90, top_k=40, repeat_penalty=1.05`).
+  - `Qwen 3.5`: 대괄호 헤더 폐기, `<context>`(`<topic>`, `<glossary>`, `<recent_context>`) / `<source>` XML 격리 + 빈 `<think>\n\n</think>\n` 프리필 (`temp=0.20, top_p=0.85, top_k=20, min_p=0.05, repeat_penalty=1.05`).
+  - `Hy-MT3`: `temp=0.10, top_p=0.85, top_k=20, repeat_penalty=1.05` 및 입력/출력 줄 수 불일치 시 단어 중간 절단 없이 즉시 단일 줄/문장 분할 폴백.
+- **공통 후처리·오염 감지·동적 `max_tokens`**
+  - `<think>`, `<thought>`, `<|channel>thought`, `<context>`, `<source>`, 메타 헤더(`[Background Information]`, `[Source Text]`, `[출처 텍스트]`, `->`) 제거 및 `OutputPollutionReport` 감지.
+  - 일본어/한자 잔존 비율 검사(DNT 보호 용어 제외, 15% 이상 또는 가나 2자 이상+10% 이상) 및 마커 무결성 검증 실패 시 클린 컨텍스트 재시도.
+  - `estimate_max_output_tokens_for_prompt`: `max(48, ceil(input_tokens * 2.4))`로 통일.
+- **Rust C-ABI 분리 (`ios/rust-core/include/fluo_ios_core.h`, `ios/rust-core/src/lib.rs`, `Cargo.toml`)**
+  - `crate-type = ["staticlib", "rlib"]`로 Windows 호스트 `cargo test --lib` 가능화 (iOS `libfluo_ios_core.a` 산출물 동일).
+  - 신규 C-ABI: `fluo_prepare_translation_request`, `fluo_postprocess_translation`, `fluo_pack_short_paragraph_batch`, `fluo_unpack_short_paragraph_batch`.
+
+### ② 빌드 / 테스트 결과
+- `tauri-app/src-tauri`: `cargo test --release --features vulkan,universal-cpu --lib` → **`96 passed; 0 failed; 2 ignored`** (`test_step1_cache_pollution_and_line_mismatch_guards` 포함).
+- `ios/rust-core`: `cargo test --lib` → **`4 passed; 0 failed`** (`test_ios_cache_key_separation`, `test_ios_cabi_prepare_and_postprocess`, `test_ios_short_paragraph_batching_and_fallback`, `test_ios_dynamic_max_tokens_and_hymt3_line_mismatch`).
+- `rustfmt --check --edition 2021 ios/rust-core/src/lib.rs` → 종료 코드 `0`, Edition 2024 문법(`&& let`, `is_none_or`, `is_some_and`) `0 matches`.
+
+### ③ 자가 수정 사항
+- Windows `ios/rust-core` 초기 컴파일에서 `IosGlossaryRule.dnt` → `do_not_translate` 필드명 및 `build_pure_family_prompts` 슬라이스 타입(`&[&IosGlossaryRule]`) 불일치 9건 즉시 수정 후 전체 통과.
+- `text::cache_key`, `build_prompt_ext`, `clean_translation_output` 레거시 함수 `#[allow(dead_code)]` 정리.

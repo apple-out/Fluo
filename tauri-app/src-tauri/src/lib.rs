@@ -670,6 +670,19 @@ fn sync_ui_theme_to_tabs(
     browser::sync_ui_theme_to_tabs(&app, is_dark, &accent, tinted)
 }
 
+pub fn scoped_page_style_key(style: &str, provider: ProviderKind, model: &str) -> String {
+    let model_id = if provider == ProviderKind::HyMt2 && model.trim().is_empty() {
+        hy_mt2::DEFAULT_HY_MT2_MODEL_ID
+    } else {
+        model.trim()
+    };
+    format!(
+        "{style}|{}|{model_id}|{}",
+        provider.as_str(),
+        ai::PROMPT_VERSION
+    )
+}
+
 #[tauri::command]
 fn save_page_translation_override(
     state: State<'_, AppState>,
@@ -678,9 +691,12 @@ fn save_page_translation_override(
     translation: String,
     target_language: Option<String>,
 ) -> Result<(), String> {
-    let (default_lang, style) = {
+    let (default_lang, style_key) = {
         let settings = lock(&state.settings);
-        (settings.target_language.clone(), settings.style.clone())
+        (
+            settings.target_language.clone(),
+            scoped_page_style_key(&settings.style, settings.provider, &settings.model),
+        )
     };
     let target_language = target_language
         .map(|v| v.trim().to_string())
@@ -696,7 +712,7 @@ fn save_page_translation_override(
         &db,
         &page_url,
         &target_language,
-        &style,
+        &style_key,
         &[(source_hash, translation)],
     )
 }
@@ -1283,6 +1299,18 @@ async fn run_translation_request(
             settings.base_url.trim()
         ),
     };
+    let effective_model_id =
+        if settings.provider == ProviderKind::HyMt2 && settings.model.trim().is_empty() {
+            hy_mt2::DEFAULT_HY_MT2_MODEL_ID
+        } else {
+            settings.model.trim()
+        };
+    let runtime_id = match settings.provider {
+        ProviderKind::HyMt2 => "llama-cpp".to_string(),
+        _ => provider_key.clone(),
+    };
+    let page_style_key =
+        scoped_page_style_key(&requested_style, settings.provider, effective_model_id);
     if let Some(ch) = on_event {
         let backend_label = if settings.provider == ProviderKind::HyMt2 {
             state.hy_mt2.detect_hardware_cached().active_backend.clone()
@@ -1292,7 +1320,7 @@ async fn run_translation_request(
         let _ = ch.send(TranslationStreamEvent::Started {
             total: segments.len(),
             backend: backend_label,
-            model: settings.model.clone(),
+            model: effective_model_id.to_string(),
             detected_style: detected_style.map(str::to_string),
         });
     }
@@ -1322,14 +1350,16 @@ async fn run_translation_request(
             continue;
         }
         let source_hash = text::sha256_hex(&normalized);
+        let source_lang = text::detect_source_lang_tag(&normalized);
         let (glossary, glossary_hash) = ai::glossary_context(&entries, &normalized);
-        let cache_key = text::cache_key(
+        let cache_key = text::cache_key_v2(
             &source_hash,
-            &provider_key,
-            settings.model.trim(),
+            &runtime_id,
+            effective_model_id,
             ai::PROMPT_VERSION,
-            &style,
+            source_lang,
             &target_language,
+            &style,
             &glossary_hash,
         );
         let cached = if force {
@@ -1401,7 +1431,7 @@ async fn run_translation_request(
                 &db,
                 url,
                 &target_language,
-                &requested_style,
+                &page_style_key,
                 &page_entries,
             );
         }
@@ -1669,7 +1699,7 @@ async fn run_translation_request(
                         &tx,
                         url,
                         &target_language,
-                        &requested_style,
+                        &page_style_key,
                         &final_page_entries,
                     );
                 }
@@ -1765,7 +1795,7 @@ async fn run_translation_request(
     if !is_private_tab && let Some(url) = page_url.as_deref() {
         let db = lock(&state.db);
         let _ =
-            db::save_page_translations(&db, url, &target_language, &requested_style, &page_entries);
+            db::save_page_translations(&db, url, &target_language, &page_style_key, &page_entries);
     }
 
     Ok(order_results(&segments, results))
@@ -1873,9 +1903,12 @@ fn load_saved_page_translations(
     segments: Vec<SegmentInput>,
     target_language: Option<String>,
 ) -> Result<Vec<SegmentResult>, String> {
-    let (default_lang, style) = {
+    let (default_lang, style_key) = {
         let settings = lock(&state.settings);
-        (settings.target_language.clone(), settings.style.clone())
+        (
+            settings.target_language.clone(),
+            scoped_page_style_key(&settings.style, settings.provider, &settings.model),
+        )
     };
     let target_language = target_language
         .map(|value| value.trim().to_string())
@@ -1883,7 +1916,7 @@ fn load_saved_page_translations(
         .unwrap_or(default_lang);
     let saved = {
         let db = lock(&state.db);
-        db::load_page_translations(&db, &page_url, &target_language, &style)?
+        db::load_page_translations(&db, &page_url, &target_language, &style_key)?
     };
     if saved.is_empty() {
         return Ok(Vec::new());

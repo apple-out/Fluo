@@ -35,6 +35,42 @@ pub fn page_id(url: &str) -> String {
     sha256_hex(url)[..16].to_string()
 }
 
+pub fn detect_source_lang_tag(text: &str) -> &'static str {
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_hanzi = false;
+    let mut has_cyrillic = false;
+    let mut has_arabic = false;
+    let mut has_latin = false;
+    for ch in text.chars() {
+        match ch {
+            '\u{3040}'..='\u{30FF}' | '\u{FF66}'..='\u{FF9F}' => has_kana = true,
+            '\u{AC00}'..='\u{D7A3}' | '\u{3131}'..='\u{318E}' => has_hangul = true,
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => has_hanzi = true,
+            '\u{0400}'..='\u{04FF}' => has_cyrillic = true,
+            '\u{0600}'..='\u{06FF}' => has_arabic = true,
+            'a'..='z' | 'A'..='Z' => has_latin = true,
+            _ => {}
+        }
+    }
+    if has_kana {
+        "ja"
+    } else if has_hangul {
+        "ko"
+    } else if has_hanzi {
+        "zh"
+    } else if has_cyrillic {
+        "ru"
+    } else if has_arabic {
+        "ar"
+    } else if has_latin {
+        "en"
+    } else {
+        "auto"
+    }
+}
+
+#[allow(dead_code)]
 pub fn cache_key(
     source_hash: &str,
     provider: &str,
@@ -52,6 +88,33 @@ pub fn cache_key(
             prompt_version,
             style,
             target_language,
+            glossary_hash,
+        ]
+        .join("\u{1f}"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cache_key_v2(
+    source_hash: &str,
+    runtime_id: &str,
+    model_id: &str,
+    prompt_version: &str,
+    source_lang: &str,
+    target_language: &str,
+    style: &str,
+    glossary_hash: &str,
+) -> String {
+    sha256_hex(
+        &[
+            "ckv2",
+            source_hash,
+            runtime_id,
+            model_id,
+            prompt_version,
+            source_lang,
+            target_language,
+            style,
             glossary_hash,
         ]
         .join("\u{1f}"),

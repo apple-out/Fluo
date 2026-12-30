@@ -1218,13 +1218,16 @@ fn update_page_load(app: &AppHandle, tab_id: &str, url: &str, event: PageLoadEve
         let _ = crate::db::record_history(&db, &url, &title);
     }
     if let Some(finished_url) = finished_url {
-        let (target_language, style) = {
+        let (target_language, style_key) = {
             let settings = lock(&state.settings);
-            (settings.target_language.clone(), settings.style.clone())
+            (
+                settings.target_language.clone(),
+                crate::scoped_page_style_key(&settings.style, settings.provider, &settings.model),
+            )
         };
         let has_saved = {
             let db = lock(&state.db);
-            crate::db::has_page_translations(&db, &finished_url, &target_language, &style)
+            crate::db::has_page_translations(&db, &finished_url, &target_language, &style_key)
                 .unwrap_or(false)
         };
         if has_saved {

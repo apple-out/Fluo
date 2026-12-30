@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::text;
 
-pub const PROMPT_VERSION: &str = "2";
+pub const PROMPT_VERSION: &str = "v15";
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
 const GEMINI_MODELS_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 

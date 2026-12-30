@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -16,9 +16,90 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::logit_bias::LlamaLogitBias;
 use llama_cpp_2::token::LlamaToken;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelFamily {
+    HyMt2,
+    HyMt3,
+    Qwen35,
+    Gemma4,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModelFamilyCapabilities {
+    supports_kv_q8: bool,
+    supports_flash_attn: bool,
+    #[allow(dead_code)]
+    prefer_clean_context_per_request: bool,
+    #[allow(dead_code)]
+    supports_kv_prefix_reuse: bool,
+}
+
+impl ModelFamily {
+    fn capabilities(self) -> ModelFamilyCapabilities {
+        match self {
+            Self::HyMt2 | Self::HyMt3 => ModelFamilyCapabilities {
+                supports_kv_q8: true,
+                supports_flash_attn: true,
+                prefer_clean_context_per_request: false,
+                supports_kv_prefix_reuse: true,
+            },
+            Self::Qwen35 => ModelFamilyCapabilities {
+                supports_kv_q8: false,
+                supports_flash_attn: true,
+                prefer_clean_context_per_request: true,
+                supports_kv_prefix_reuse: false,
+            },
+            Self::Gemma4 => ModelFamilyCapabilities {
+                supports_kv_q8: true,
+                supports_flash_attn: true,
+                prefer_clean_context_per_request: false,
+                supports_kv_prefix_reuse: true,
+            },
+        }
+    }
+
+    fn detect_from_meta(arch: &str, name_or_path: &str, chat_template: &str) -> Self {
+        let arch_l = arch.to_ascii_lowercase();
+        let name_l = name_or_path.to_ascii_lowercase();
+        if arch_l.contains("qwen35") || name_l.contains("qwen3.5") || name_l.contains("qwen35") {
+            Self::Qwen35
+        } else if arch_l.contains("gemma4")
+            || name_l.contains("gemma-4")
+            || name_l.contains("gemma4")
+        {
+            Self::Gemma4
+        } else if arch_l.contains("hunyuan") || chat_template.contains("hy_User") {
+            if name_l.contains("mt3") || name_l.contains("hy-mt3") {
+                Self::HyMt3
+            } else {
+                Self::HyMt2
+            }
+        } else if chat_template.contains("<|turn>") {
+            Self::Gemma4
+        } else if chat_template.contains("<|im_start|>") {
+            Self::Qwen35
+        } else {
+            Self::HyMt2
+        }
+    }
+
+    fn detect(model: &LlamaModel, model_id_or_path: &str) -> Self {
+        let arch = model
+            .meta_val_str("general.architecture")
+            .unwrap_or_default();
+        let name = model.meta_val_str("general.name").unwrap_or_default();
+        let tmpl = model
+            .meta_val_str("tokenizer.chat_template")
+            .unwrap_or_default();
+        let combined = format!("{name} {model_id_or_path}");
+        Self::detect_from_meta(&arch, &combined, &tmpl)
+    }
+}
+
 struct LoadedModel {
     model_path: String,
     n_ctx: u32,
+    family: ModelFamily,
     backend: Arc<LlamaBackend>,
     model: LlamaModel,
 }
@@ -1696,6 +1777,7 @@ fn apply_ios_glossary_post_enforce(
     }
 }
 
+#[allow(dead_code)]
 fn build_prompt_ext(
     model: &LlamaModel,
     source: &str,
@@ -1785,13 +1867,17 @@ fn build_prompt_ext_with_history(
     let mut bg_blocks: Vec<String> = Vec::new();
     if let Some(topic) = clean_topic {
         if use_zh_template {
-            bg_blocks.push(format!("主题：{topic}"));
+            bg_blocks.push(format!(
+                "主题：{topic}（仅作背景参考，切勿用标题词替换原文词汇）"
+            ));
         } else {
-            bg_blocks.push(format!("Topic: {topic}"));
+            bg_blocks.push(format!(
+                "Topic: {topic} (genre/context hint only — do NOT replace source words with title words)"
+            ));
         }
     }
     if !history_pairs.is_empty() && source.trim().chars().count() > 14 {
-        let mut total_chars = 0usize;
+        let mut total_tokens = 0usize;
         let mut pair_lines = Vec::new();
         for (prev_src, prev_tgt) in history_pairs.iter().rev().take(2) {
             let s_trim = prev_src.trim().replace('\n', " ");
@@ -1804,11 +1890,11 @@ fn build_prompt_ext_with_history(
                 continue;
             }
             let line = format!("{s_trim} -> {t_trim}");
-            let line_len = line.chars().count();
-            if !pair_lines.is_empty() && total_chars + line_len > 280 {
+            let line_tokens = estimate_approx_tokens(&line);
+            if !pair_lines.is_empty() && total_tokens + line_tokens > 120 {
                 break;
             }
-            total_chars += line_len;
+            total_tokens += line_tokens;
             pair_lines.push(line);
         }
         pair_lines.reverse();
@@ -1898,13 +1984,583 @@ fn build_prompt_ext_with_history(
     )
 }
 
+const IOS_PROMPT_VERSION: &str = "fluo-ios-v15";
+
+fn sha256_hex_ios(input: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = input.as_bytes().to_vec();
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
+}
+
+fn detect_source_lang_tag(text: &str) -> &'static str {
+    let mut has_kana = false;
+    let mut has_hangul = false;
+    let mut has_hanzi = false;
+    let mut has_cyrillic = false;
+    let mut has_arabic = false;
+    let mut has_latin = false;
+    for ch in text.chars() {
+        match ch {
+            '\u{3040}'..='\u{30FF}' | '\u{FF66}'..='\u{FF9F}' => has_kana = true,
+            '\u{AC00}'..='\u{D7A3}' | '\u{3131}'..='\u{318E}' => has_hangul = true,
+            '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' => has_hanzi = true,
+            '\u{0400}'..='\u{04FF}' => has_cyrillic = true,
+            '\u{0600}'..='\u{06FF}' => has_arabic = true,
+            'a'..='z' | 'A'..='Z' => has_latin = true,
+            _ => {}
+        }
+    }
+    if has_kana {
+        "ja"
+    } else if has_hangul {
+        "ko"
+    } else if has_hanzi {
+        "zh"
+    } else if has_cyrillic {
+        "ru"
+    } else if has_arabic {
+        "ar"
+    } else if has_latin {
+        "en"
+    } else {
+        "auto"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ios_cache_key(
+    source: &str,
+    model_id: &str,
+    runtime_id: &str,
+    prompt_version: &str,
+    source_lang: &str,
+    target_lang: &str,
+    style: &str,
+    glossary_hash: &str,
+) -> String {
+    let source_hash = sha256_hex_ios(source.trim());
+    let joined = [
+        "ckv2",
+        source_hash.as_str(),
+        runtime_id.trim(),
+        model_id.trim(),
+        prompt_version.trim(),
+        source_lang.trim(),
+        target_lang.trim(),
+        style.trim(),
+        glossary_hash.trim(),
+    ]
+    .join("\u{1f}");
+    sha256_hex_ios(&joined)
+}
+
+fn estimate_approx_tokens(s: &str) -> usize {
+    let mut cjk = 0usize;
+    let mut ascii_bytes = 0usize;
+    for ch in s.chars() {
+        if ('\u{3040}'..='\u{30FF}').contains(&ch)
+            || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+            || ('\u{AC00}'..='\u{D7A3}').contains(&ch)
+        {
+            cjk += 1;
+        } else if ch.is_ascii() && !ch.is_ascii_whitespace() {
+            ascii_bytes += 1;
+        }
+    }
+    let cjk_toks = ((cjk as f32) * 1.2).ceil() as usize;
+    let ascii_toks = ((ascii_bytes as f32) / 3.5).ceil() as usize;
+    cjk_toks + ascii_toks
+}
+
+fn count_non_empty_lines(s: &str) -> usize {
+    s.lines().filter(|l| !l.trim().is_empty()).count()
+}
+
+fn extract_inline_marker_ids(s: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = s;
+    while let Some(open) = rest.find("[[") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("]]") else {
+            break;
+        };
+        let inner = &after[..close];
+        if inner.starts_with("img")
+            && inner.len() > 3
+            && inner[3..].chars().all(|c| c.is_ascii_digit())
+        {
+            ids.push(inner.to_string());
+        } else if let Some((id_part, _)) = inner.split_once('|') {
+            let id_t = id_part.trim();
+            if !id_t.is_empty() && id_t.chars().all(|c| c.is_ascii_digit()) {
+                ids.push(id_t.to_string());
+            }
+        }
+        rest = &after[close + 2..];
+    }
+    ids
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct OutputPollutionReport {
+    meta_leaked: bool,
+    markers_corrupted: bool,
+    excess_ja_cjk_residue: bool,
+    ja_cjk_residue_ratio: f32,
+    line_count_mismatch: bool,
+}
+
+impl OutputPollutionReport {
+    fn needs_retry(&self) -> bool {
+        self.meta_leaked
+            || self.markers_corrupted
+            || self.excess_ja_cjk_residue
+            || self.line_count_mismatch
+    }
+}
+
+fn inspect_translation_pollution(
+    family: ModelFamily,
+    source_text: &str,
+    raw_output: &str,
+    cleaned_output: &str,
+    norm_target: &str,
+    dnt_terms: &[&str],
+) -> OutputPollutionReport {
+    let lower_raw = raw_output.to_ascii_lowercase();
+    let lower_src = source_text.to_ascii_lowercase();
+    let meta_markers = [
+        "[background information]",
+        "[source text]",
+        "[출처 텍스트]",
+        "[원문 텍스트]",
+        "[배경 정보]",
+        "<context>",
+        "</context>",
+        "<recent_context>",
+        "translates to \"",
+    ];
+    let mut meta_leaked = meta_markers
+        .iter()
+        .any(|m| lower_raw.contains(m) && !lower_src.contains(m));
+    if !meta_leaked && !source_text.contains("->") && cleaned_output.contains("->") {
+        meta_leaked = cleaned_output.lines().any(|l| l.contains(" -> "));
+    }
+
+    let src_markers = extract_inline_marker_ids(source_text);
+    let out_markers = extract_inline_marker_ids(cleaned_output);
+    let markers_corrupted = src_markers.iter().any(|id| !out_markers.contains(id));
+
+    let src_has_kana = source_text
+        .chars()
+        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
+    let src_has_hanzi = source_text
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c));
+    let mut excess_ja_cjk_residue = false;
+    let mut ja_cjk_residue_ratio = 0.0f32;
+    if norm_target == "Korean" && (src_has_kana || src_has_hanzi) {
+        let mut scrubbed = unwrap_inline_markers_for_shortcut(cleaned_output);
+        for term in dnt_terms {
+            let t = term.trim();
+            if !t.is_empty() {
+                scrubbed = scrubbed.replace(t, "");
+            }
+        }
+        let mut kana = 0usize;
+        let mut hanzi = 0usize;
+        let mut total_letters = 0usize;
+        for ch in scrubbed.chars() {
+            if ('\u{3040}'..='\u{30FF}').contains(&ch) {
+                kana += 1;
+                total_letters += 1;
+            } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+                || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+            {
+                hanzi += 1;
+                total_letters += 1;
+            } else if ('\u{AC00}'..='\u{D7A3}').contains(&ch)
+                || ('\u{3131}'..='\u{318E}').contains(&ch)
+                || ch.is_ascii_alphabetic()
+            {
+                total_letters += 1;
+            }
+        }
+        if total_letters > 0 {
+            ja_cjk_residue_ratio = ((kana + hanzi) as f32) / (total_letters as f32);
+            if total_letters >= 4
+                && (ja_cjk_residue_ratio >= 0.15
+                    || (src_has_kana && kana >= 2 && ja_cjk_residue_ratio >= 0.10))
+            {
+                excess_ja_cjk_residue = true;
+            }
+        }
+    }
+
+    let src_lines = count_non_empty_lines(source_text);
+    let out_lines = count_non_empty_lines(cleaned_output);
+    let line_count_mismatch = family == ModelFamily::HyMt3
+        && ((src_lines >= 2 && out_lines != src_lines) || (src_lines == 1 && out_lines >= 2));
+
+    OutputPollutionReport {
+        meta_leaked,
+        markers_corrupted,
+        excess_ja_cjk_residue,
+        ja_cjk_residue_ratio,
+        line_count_mismatch,
+    }
+}
+
+fn family_sampling_defaults(family: ModelFamily) -> (f32, f32, i32, f32) {
+    match family {
+        ModelFamily::Gemma4 => (0.15, 0.90, 40, 1.05),
+        ModelFamily::Qwen35 => (0.20, 0.85, 20, 1.05),
+        ModelFamily::HyMt3 => (0.10, 0.85, 20, 1.05),
+        ModelFamily::HyMt2 => (0.00, 0.80, 20, 1.01),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pure_family_prompts(
+    family: ModelFamily,
+    source: &str,
+    norm_target: &str,
+    style: &str,
+    page_title: Option<&str>,
+    glossary_rules: &[&IosGlossaryRule],
+    history_pairs: &[(String, String)],
+    omit_marker_clause: bool,
+) -> (String, String, String, bool) {
+    let is_dialogue = is_dialogue_segment(source);
+    let style_clause = hy_mt2_style_tag(style, source, is_dialogue)
+        .map(|tag| format!(" Style: [{tag}]."))
+        .unwrap_or_default();
+    let has_markers = !omit_marker_clause && source.contains("[[") && source.contains("]]");
+    let has_link_markers = has_markers && source.contains('|');
+    let has_img_markers = !omit_marker_clause && source.contains("[[img");
+    let marker_clause = if has_link_markers && has_img_markers {
+        ", preserving [[0|...]] and [[img0]] markers verbatim"
+    } else if has_link_markers {
+        ", preserving [[0|...]] markers verbatim"
+    } else if has_img_markers {
+        ", preserving [[img0]] markers verbatim"
+    } else if has_markers {
+        ", preserving [[0|...]] markers verbatim"
+    } else {
+        ""
+    };
+    let clean_topic = page_title
+        .and_then(sanitize_page_title_context)
+        .filter(|t| {
+            !is_dialogue
+                && source.chars().count() >= 8
+                && !source
+                    .to_ascii_lowercase()
+                    .contains(&t.to_ascii_lowercase())
+        });
+
+    let mut capped_history = Vec::new();
+    if !history_pairs.is_empty() && source.trim().chars().count() > 14 {
+        let mut total_tokens = 0usize;
+        for (prev_src, prev_tgt) in history_pairs.iter().rev().take(2) {
+            let s_trim = prev_src.trim().replace('\n', " ");
+            let t_trim = prev_tgt.trim().replace('\n', " ");
+            if s_trim.is_empty()
+                || t_trim.is_empty()
+                || s_trim.chars().count() > 160
+                || t_trim.chars().count() > 200
+            {
+                continue;
+            }
+            let line = format!("{s_trim} -> {t_trim}");
+            let line_tokens = estimate_approx_tokens(&line);
+            if !capped_history.is_empty() && total_tokens + line_tokens > 120 {
+                break;
+            }
+            total_tokens += line_tokens;
+            capped_history.push(line);
+        }
+        capped_history.reverse();
+    }
+
+    match family {
+        ModelFamily::Qwen35 => {
+            let sys = format!(
+                "You are a professional translator. Output ONLY the translated text into {norm_target} with no explanations, notes, XML tags, or thinking. Preserve every [[n|...]] and [[imgN]] marker verbatim. Follow all glossary rules and do NOT translate protected terms.{style_clause}"
+            );
+            let mut ctx_parts = Vec::new();
+            if let Some(topic) = clean_topic {
+                ctx_parts.push(format!(
+                    "<topic note=\"genre/background hint only; do NOT replace source words with title words\">{topic}</topic>"
+                ));
+            }
+            if !glossary_rules.is_empty() {
+                let mut g_lines = Vec::new();
+                for r in glossary_rules.iter().take(12) {
+                    let t = if r.do_not_translate {
+                        r.source.as_str()
+                    } else {
+                        r.target.as_str()
+                    };
+                    g_lines.push(format!("{} => {}", r.source, t));
+                }
+                ctx_parts.push(format!("<glossary>\n{}\n</glossary>", g_lines.join("\n")));
+            }
+            if !capped_history.is_empty() {
+                ctx_parts.push(format!(
+                    "<recent_context>\n{}\n</recent_context>",
+                    capped_history.join("\n")
+                ));
+            }
+            let ctx_block = if ctx_parts.is_empty() {
+                String::new()
+            } else {
+                format!("<context>\n{}\n</context>\n\n", ctx_parts.join("\n"))
+            };
+            let user = format!(
+                "{ctx_block}<source>\n{source}\n</source>\n\nTranslate ONLY the text inside <source>...</source> into {norm_target}{marker_clause}.{style_clause} Never output <context>, <source>, XML tags, explanations, or thinking."
+            );
+            let raw = format!(
+                "<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
+            );
+            (sys, user, raw, false)
+        }
+        ModelFamily::Gemma4 => {
+            let sys = format!(
+                "You are a professional translator into {norm_target}. Rules: (1) Output ONLY the translated text—no thinking, notes, explanations, or wrapping quotes. (2) Keep dialogue speech register (polite vs. casual / 존댓말·반말) consistent for each speaker. (3) Keep character names and proper nouns consistent across the page, obey glossary/do-NOT-translate terms, and preserve every [[n|...]] and [[imgN]] marker verbatim.{style_clause}"
+            );
+            let mut sections = Vec::new();
+            if !glossary_rules.is_empty() {
+                let mut lines = vec!["Reference the following translations:".to_string()];
+                for r in glossary_rules.iter().take(12) {
+                    if r.do_not_translate {
+                        lines.push(format!("\"{}\" (do NOT translate)", r.source));
+                    } else {
+                        lines.push(format!("\"{}\" translates to \"{}\"", r.source, r.target));
+                    }
+                }
+                sections.push(lines.join("\n"));
+            }
+            let mut bg = Vec::new();
+            if let Some(topic) = clean_topic {
+                bg.push(format!(
+                    "Topic: {topic} (genre/context hint only — do NOT replace source words with title words)"
+                ));
+            }
+            bg.extend(capped_history);
+            if !bg.is_empty() {
+                sections.push(format!("[Background Information]\n{}", bg.join("\n")));
+            }
+            if sections.is_empty() {
+                sections.push(format!(
+                    "Translate the following segment into {norm_target}{marker_clause}, without additional explanation.{style_clause}\n\n{source}"
+                ));
+            } else {
+                sections.push(format!(
+                    "Translate the following segment into {norm_target}{marker_clause}, considering the background information, without additional explanation.{style_clause}\n\n[Source Text]\n{source}"
+                ));
+            }
+            let user = sections.join("\n\n");
+            let raw =
+                format!("<|turn>system\n{sys}<turn|>\n<|turn>user\n{user}<turn|>\n<|turn>model\n");
+            (sys, user, raw, true)
+        }
+        ModelFamily::HyMt2 | ModelFamily::HyMt3 => {
+            let mut sections = Vec::new();
+            if !glossary_rules.is_empty() {
+                let mut lines = vec!["Reference the following translations:".to_string()];
+                for r in glossary_rules.iter().take(12) {
+                    let t = if r.do_not_translate {
+                        r.source.as_str()
+                    } else {
+                        r.target.as_str()
+                    };
+                    lines.push(format!("\"{}\" translates to \"{}\"", r.source, t));
+                }
+                sections.push(lines.join("\n"));
+            }
+            let mut bg = Vec::new();
+            if let Some(topic) = clean_topic {
+                bg.push(format!(
+                    "Topic: {topic} (genre/context hint only — do NOT replace source words with title words)"
+                ));
+            }
+            bg.extend(capped_history);
+            if !bg.is_empty() {
+                sections.push(format!("[Background Information]\n{}", bg.join("\n")));
+            }
+            sections.push(format!(
+                "Translate the following segment into {norm_target}{marker_clause}, without additional explanation.{style_clause}\n\n[Source Text]\n{source}"
+            ));
+            let user = sections.join("\n\n");
+            let raw = format!("<｜hy_begin▁of▁sentence｜><｜hy_User｜>{user}<｜hy_Assistant｜>");
+            (String::new(), user, raw, false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prompt_for_family_with_history(
+    model: &LlamaModel,
+    family: ModelFamily,
+    source: &str,
+    norm_target: &str,
+    style: &str,
+    page_title: Option<&str>,
+    glossary_hint: &str,
+    omit_marker_clause: bool,
+    history_pairs: &[(String, String)],
+) -> (String, bool) {
+    match family {
+        ModelFamily::HyMt2 | ModelFamily::HyMt3 => {
+            let (hy_or_rendered, uses_hy_template) = build_prompt_ext_with_history(
+                model,
+                source,
+                norm_target,
+                style,
+                page_title,
+                glossary_hint,
+                omit_marker_clause,
+                history_pairs,
+            );
+            (hy_or_rendered, !uses_hy_template)
+        }
+        ModelFamily::Qwen35 | ModelFamily::Gemma4 => {
+            let (_, rules) = parse_ios_glossary_hint(glossary_hint);
+            let rule_refs: Vec<&IosGlossaryRule> = rules.iter().collect();
+            let (_, _, raw, add_bos) = build_pure_family_prompts(
+                family,
+                source,
+                norm_target,
+                style,
+                page_title,
+                &rule_refs,
+                history_pairs,
+                omit_marker_clause,
+            );
+            (raw, add_bos)
+        }
+    }
+}
+
 #[inline]
+#[allow(dead_code)]
 fn has_stop_marker(output: &str) -> bool {
     output.contains("<｜hy_place▁holder▁no▁2｜>")
         || output.contains("<｜hy_EOT｜>")
+        || output.contains("<｜hy_User｜>")
         || output.contains("<|im_end|>")
+        || output.contains("<|endoftext|>")
+        || output.contains("<|im_start|>")
+        || output.contains("<turn|>")
+        || output.contains("<|turn>")
+        || output.contains("<end_of_turn>")
+        || output.contains("<start_of_turn>")
         || output.contains("[|endofturn|]")
         || output.contains("<|eot_id|>")
+}
+
+#[inline]
+fn has_stop_marker_for_family(family: ModelFamily, output: &str) -> bool {
+    match family {
+        ModelFamily::HyMt2 | ModelFamily::HyMt3 => {
+            output.contains("<｜hy_place▁holder▁no▁2｜>")
+                || output.contains("<｜hy_EOT｜>")
+                || output.contains("<｜hy_User｜>")
+        }
+        ModelFamily::Qwen35 => {
+            output.contains("<|im_end|>")
+                || output.contains("<|endoftext|>")
+                || output.contains("<|im_start|>")
+        }
+        ModelFamily::Gemma4 => {
+            output.contains("<turn|>")
+                || output.contains("<|turn>")
+                || output.contains("<end_of_turn>")
+                || output.contains("<start_of_turn>")
+        }
+    }
 }
 
 #[inline]
@@ -1967,30 +2623,194 @@ impl RepetitionGuard {
 
 fn estimate_max_output_tokens_for_prompt(
     source_token_len: u32,
-    source_text: &str,
-    norm_target: &str,
+    _source_text: &str,
+    _norm_target: &str,
     ctx_size: u32,
 ) -> u32 {
-    let has_hanzi = source_text
-        .chars()
-        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c));
-    let target_is_cjk = matches!(
-        norm_target,
-        "Korean" | "Japanese" | "Chinese" | "Traditional Chinese"
-    );
-    let est = if (has_hanzi && !target_is_cjk) || source_text.matches('[').count() >= 4 {
-        source_token_len.saturating_mul(3).saturating_add(56)
-    } else if source_token_len <= 24 {
-        source_token_len.saturating_mul(2).saturating_add(48)
-    } else {
-        source_token_len
-            .saturating_mul(9)
-            .saturating_div(4)
-            .saturating_add(64)
-    };
-    est.clamp(64, ctx_size.saturating_sub(256).max(64))
+    let dynamic_cap = ((source_token_len as f64) * 2.4).ceil() as u32;
+    dynamic_cap.clamp(48, ctx_size.saturating_sub(256).max(48))
 }
 
+fn strip_tagged_block(mut s: String, open_tag: &str, close_tag: &str) -> String {
+    loop {
+        let Some(start) = s.find(open_tag) else {
+            break;
+        };
+        let content_start = start + open_tag.len();
+        if let Some(rel_end) = s[content_start..].find(close_tag) {
+            let end = content_start + rel_end + close_tag.len();
+            s.replace_range(start..end, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    if let Some(end_idx) = s.rfind(close_tag) {
+        s = s[end_idx + close_tag.len()..].to_string();
+    }
+    s
+}
+
+fn clean_general_slm_output(source_text: &str, raw: &str) -> String {
+    let mut s = raw.to_string();
+    s = strip_tagged_block(s, "<think>", "</think>");
+    s = strip_tagged_block(s, "<thought>", "</thought>");
+    s = strip_tagged_block(s, "<|channel>thought", "<channel|>");
+    if !source_text.contains("<context>") {
+        s = strip_tagged_block(s, "<context>", "</context>");
+    }
+    if !source_text.contains("<source>") {
+        s = s.replace("<source>", "").replace("</source>", "");
+    }
+
+    for stop in [
+        "<|im_start|>",
+        "<|turn>",
+        "<start_of_turn>",
+        "<|endoftext|>",
+        "<｜hy_User｜>",
+    ] {
+        if let Some(pos) = s.find(stop) {
+            s.truncate(pos);
+        }
+    }
+    for tok in [
+        "<|im_end|>",
+        "<turn|>",
+        "<end_of_turn>",
+        "<｜hy_place▁holder▁no▁2｜>",
+        "<｜hy_EOT｜>",
+        "<｜hy_Assistant｜>",
+        "<｜hy_begin▁of▁sentence｜>",
+        "<｜hy_end▁of▁sentence｜>",
+        "[|endofturn|]",
+        "<|eot_id|>",
+    ] {
+        if s.contains(tok) {
+            s = s.replace(tok, "");
+        }
+    }
+
+    let src_has_arrow = source_text.contains("->");
+    let src_lower_all = source_text.to_ascii_lowercase();
+    let mut kept_lines = Vec::new();
+    for line in s.lines() {
+        let lt = line.trim();
+        let ll = lt.to_ascii_lowercase();
+        let is_leaked_meta = [
+            "[background information]",
+            "[source text]",
+            "[출처 텍스트]",
+            "[원문 텍스트]",
+            "[배경 정보]",
+        ]
+        .iter()
+        .any(|m| ll == *m && !src_lower_all.contains(m))
+            || (ll.starts_with("topic:") && !src_lower_all.contains("topic:"))
+            || (!src_has_arrow && lt.contains(" -> "));
+        if is_leaked_meta {
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    let mut out = kept_lines.join("\n").trim().to_string();
+    let src_trim = source_text.trim();
+    let src_lower = src_trim.to_ascii_lowercase();
+    let src_has_outer_quote = matches!(
+        (src_trim.chars().next(), src_trim.chars().last()),
+        (Some('"'), Some('"'))
+            | (Some('\''), Some('\''))
+            | (Some('“'), Some('”'))
+            | (Some('「'), Some('」'))
+            | (Some('『'), Some('』'))
+    );
+
+    for _ in 0..2 {
+        let before = out.clone();
+        if !src_trim.contains("```") && out.starts_with("```") {
+            if let Some(after_open) = out.strip_prefix("```") {
+                let body = if let Some(nl) = after_open.find('\n') {
+                    &after_open[nl + 1..]
+                } else {
+                    after_open
+                };
+                let body = body.trim_end();
+                let body = body.strip_suffix("```").unwrap_or(body);
+                out = body.trim().to_string();
+            }
+        }
+
+        for prefix in [
+            "here is the translation:",
+            "here's the translation:",
+            "translated text:",
+            "korean translation:",
+            "english translation:",
+            "japanese translation:",
+            "chinese translation:",
+            "translation:",
+            "translated:",
+            "번역 결과:",
+            "번역문:",
+            "번역:",
+            "翻訳:",
+            "訳文:",
+            "译文:",
+            "翻译:",
+        ] {
+            if src_lower.starts_with(prefix) {
+                continue;
+            }
+            let lower_out = out.to_ascii_lowercase();
+            if let Some(rest_start) = lower_out
+                .starts_with(prefix)
+                .then_some(prefix.len())
+                .filter(|&len| out.is_char_boundary(len))
+            {
+                out = out[rest_start..].trim().to_string();
+                break;
+            }
+        }
+
+        if !src_has_outer_quote {
+            for (open, close) in [
+                ('"', '"'),
+                ('\'', '\''),
+                ('“', '”'),
+                ('「', '」'),
+                ('『', '』'),
+            ] {
+                if out.starts_with(open)
+                    && out.ends_with(close)
+                    && out.len() >= open.len_utf8() + close.len_utf8()
+                {
+                    let inner = &out[open.len_utf8()..out.len() - close.len_utf8()];
+                    if !inner.contains(open) && !inner.contains(close) {
+                        out = inner.trim().to_string();
+                        break;
+                    }
+                }
+            }
+        }
+
+        if out == before {
+            break;
+        }
+    }
+
+    out.trim().to_string()
+}
+
+fn clean_output_for_family(family: ModelFamily, source_text: &str, raw: &str) -> String {
+    match family {
+        ModelFamily::HyMt2 | ModelFamily::HyMt3 => {
+            clean_translation_output_for_source(source_text, raw)
+        }
+        ModelFamily::Qwen35 | ModelFamily::Gemma4 => clean_general_slm_output(source_text, raw),
+    }
+}
+
+#[allow(dead_code)]
 fn clean_translation_output(raw: &str) -> String {
     clean_translation_output_for_source("", raw)
 }
@@ -4650,12 +5470,13 @@ fn dedupe_tautological_korean_apposition(source_text: &str, out: &mut String) {
 }
 
 fn finalize_translated_unit(
+    family: ModelFamily,
     source_text: &str,
     norm_target: &str,
     style: &str,
     raw: &str,
 ) -> String {
-    let cleaned = clean_translation_output_for_source(source_text, raw);
+    let cleaned = clean_output_for_family(family, source_text, raw);
     if cleaned.is_empty() {
         return source_text.to_string();
     }
@@ -6259,6 +7080,7 @@ enum RetryMode {
 
 fn build_sampler_for_mode_ios(
     n_vocab: i32,
+    family: ModelFamily,
     style: &str,
     mode: RetryMode,
     banned_tokens: &[LlamaToken],
@@ -6268,12 +7090,41 @@ fn build_sampler_for_mode_ios(
         .iter()
         .map(|&tok| LlamaLogitBias::new(tok, -10_000.0))
         .collect();
-    let mut chain = Vec::with_capacity(6);
+    let mut chain = Vec::with_capacity(8);
     if !biases.is_empty() {
         chain.push(LlamaSampler::logit_bias(n_vocab, &biases));
     }
-    match mode {
-        RetryMode::Primary => {
+    match (family, mode) {
+        (ModelFamily::HyMt3, RetryMode::Primary) => {
+            chain.extend([
+                LlamaSampler::penalties(n_vocab, 64, 1.05, 0.0, 0.0),
+                LlamaSampler::top_k(20),
+                LlamaSampler::top_p(0.85, 1),
+                LlamaSampler::temp(0.10),
+                LlamaSampler::dist(42),
+            ]);
+        }
+        (ModelFamily::Qwen35, RetryMode::Primary) => {
+            chain.extend([
+                LlamaSampler::penalties(n_vocab, 64, 1.05, 0.0, 0.0),
+                LlamaSampler::top_k(20),
+                LlamaSampler::top_p(0.85, 1),
+                LlamaSampler::min_p(0.05, 1),
+                LlamaSampler::temp(0.20),
+                LlamaSampler::dist(42),
+            ]);
+        }
+        (ModelFamily::Gemma4, RetryMode::Primary) => {
+            chain.extend([
+                LlamaSampler::penalties(n_vocab, 64, 1.05, 0.0, 0.0),
+                LlamaSampler::top_k(40),
+                LlamaSampler::top_p(0.90, 1),
+                LlamaSampler::min_p(0.05, 1),
+                LlamaSampler::temp(0.15),
+                LlamaSampler::dist(42),
+            ]);
+        }
+        (_, RetryMode::Primary) => {
             if is_polished {
                 chain.extend([
                     LlamaSampler::penalties(n_vocab, 64, 1.01, 0.0, 0.0),
@@ -6286,7 +7137,16 @@ fn build_sampler_for_mode_ios(
                 chain.push(LlamaSampler::greedy());
             }
         }
-        RetryMode::Stage1Retry => {
+        (ModelFamily::Qwen35 | ModelFamily::Gemma4, RetryMode::Stage1Retry) => {
+            chain.extend([
+                LlamaSampler::penalties(n_vocab, 64, 1.05, 0.0, 0.0),
+                LlamaSampler::top_k(24),
+                LlamaSampler::min_p(0.06, 1),
+                LlamaSampler::temp(0.16),
+                LlamaSampler::dist(17),
+            ]);
+        }
+        (_, RetryMode::Stage1Retry) => {
             if is_polished {
                 chain.push(LlamaSampler::greedy());
             } else {
@@ -6299,7 +7159,16 @@ fn build_sampler_for_mode_ios(
                 ]);
             }
         }
-        RetryMode::Stage2Clean => {
+        (ModelFamily::Qwen35 | ModelFamily::Gemma4, RetryMode::Stage2Clean) => {
+            chain.extend([
+                LlamaSampler::penalties(n_vocab, 64, 1.05, 0.0, 0.0),
+                LlamaSampler::top_k(40),
+                LlamaSampler::min_p(0.01, 1),
+                LlamaSampler::temp(0.35),
+                LlamaSampler::dist(73),
+            ]);
+        }
+        (_, RetryMode::Stage2Clean) => {
             chain.extend([
                 LlamaSampler::penalties(n_vocab, 64, 1.04, 0.0, 0.0),
                 LlamaSampler::top_k(40),
@@ -6314,7 +7183,13 @@ fn build_sampler_for_mode_ios(
 
 #[allow(dead_code)]
 fn build_retry_sampler(n_vocab: i32, style: &str) -> LlamaSampler {
-    build_sampler_for_mode_ios(n_vocab, style, RetryMode::Stage1Retry, &[])
+    build_sampler_for_mode_ios(
+        n_vocab,
+        ModelFamily::HyMt2,
+        style,
+        RetryMode::Stage1Retry,
+        &[],
+    )
 }
 
 fn piece_produces_utf8_error(pending: &[u8], piece: &[u8]) -> bool {
@@ -7238,8 +8113,9 @@ fn run_completion_once(
 ) -> Result<(String, ConfidenceSummary), String> {
     let vocab = loaded.model.vocab();
     let src_toks = vocab.tokenize(prompt_source.as_bytes(), false, false).len() as u32;
-    let (prompt, uses_hy_template) = build_prompt_ext_with_history(
+    let (prompt, add_bos) = build_prompt_for_family_with_history(
         &loaded.model,
+        loaded.family,
         prompt_source,
         norm_target,
         style,
@@ -7248,8 +8124,11 @@ fn run_completion_once(
         omit_marker_clause,
         history_pairs,
     );
-    let parse_special = prompt.contains("<｜hy_") || prompt.contains("<|") || prompt.contains("[|");
-    let tokens = vocab.tokenize(prompt.as_bytes(), !uses_hy_template, parse_special);
+    let parse_special = prompt.contains("<｜hy_")
+        || prompt.contains("<|")
+        || prompt.contains("[|")
+        || prompt.contains("<turn|>");
+    let tokens = vocab.tokenize(prompt.as_bytes(), add_bos, parse_special);
     if tokens.is_empty() {
         return Ok((orig_source.to_string(), ConfidenceSummary::default()));
     }
@@ -7260,7 +8139,8 @@ fn run_completion_once(
         .min(loaded.n_ctx)
         .max(1024);
 
-    let ctx_params = LlamaContextParams::default()
+    let caps = loaded.family.capabilities();
+    let base_ctx_params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(needed_ctx))
         .with_n_batch(512)
         .with_n_ubatch(512)
@@ -7269,10 +8149,25 @@ fn run_completion_once(
         .with_n_threads(4)
         .with_n_threads_batch(4);
 
-    let mut ctx = loaded
-        .model
-        .new_context(&loaded.backend, ctx_params)
-        .map_err(|e| format!("Context creation failed: {e}"))?;
+    let mut ctx = if caps.supports_kv_q8 && caps.supports_flash_attn {
+        let q8_params = base_ctx_params
+            .clone()
+            .with_type_k(KvCacheType::Q8_0)
+            .with_type_v(KvCacheType::Q8_0)
+            .with_flash_attention_policy(1 as _);
+        match loaded.model.new_context(&loaded.backend, q8_params) {
+            Ok(c) => c,
+            Err(_) => loaded
+                .model
+                .new_context(&loaded.backend, base_ctx_params)
+                .map_err(|e| format!("Context creation failed: {e}"))?,
+        }
+    } else {
+        loaded
+            .model
+            .new_context(&loaded.backend, base_ctx_params)
+            .map_err(|e| format!("Context creation failed: {e}"))?
+    };
 
     let mut batch = LlamaBatch::new(512, 1);
     let total_prompt = tokens.len();
@@ -7293,8 +8188,13 @@ fn run_completion_once(
             .map_err(|e| format!("Prompt decode failed: {e}"))?;
     }
 
-    let mut sampler =
-        build_sampler_for_mode_ios(vocab.n_tokens(), style, retry_mode, banned_tokens);
+    let mut sampler = build_sampler_for_mode_ios(
+        vocab.n_tokens(),
+        loaded.family,
+        style,
+        retry_mode,
+        banned_tokens,
+    );
     let enforce_clean_script = matches!(retry_mode, RetryMode::Stage2Clean);
     let src_has_cyrillic = orig_source
         .chars()
@@ -7375,7 +8275,9 @@ fn run_completion_once(
             }
         }
 
-        if piece_might_complete_stop_marker(&piece_buf) && has_stop_marker(&output) {
+        if piece_might_complete_stop_marker(&piece_buf)
+            && has_stop_marker_for_family(loaded.family, &output)
+        {
             break;
         }
         if let Some(trim_len) = rep_guard.push_and_check(token, pre_len) {
@@ -7396,11 +8298,16 @@ fn run_completion_once(
     let output_for_finalize = if history_pairs.is_empty() {
         output
     } else {
-        let cleaned = clean_translation_output_for_source(orig_source, &output);
+        let cleaned = clean_output_for_family(loaded.family, orig_source, &output);
         strip_echoed_history_pairs_ios(&cleaned, orig_source, history_pairs)
     };
-    let mut finalized =
-        finalize_translated_unit(orig_source, norm_target, style, &output_for_finalize);
+    let mut finalized = finalize_translated_unit(
+        loaded.family,
+        orig_source,
+        norm_target,
+        style,
+        &output_for_finalize,
+    );
     apply_ios_glossary_post_enforce(orig_source, &mut finalized, seg_glossary);
     Ok((finalized, conf_tracker.summary()))
 }
@@ -7444,7 +8351,20 @@ fn translate_paragraph_sentence_by_sentence_ios(
         }
         let s_t = sent.trim();
         let o_t = out_sent.trim();
-        if !s_t.is_empty() && !o_t.is_empty() && !looks_like_prompt_echo(s_t, o_t) {
+        let sent_dnt: Vec<&str> = all_rules
+            .iter()
+            .filter(|r| r.do_not_translate)
+            .map(|r| r.source.as_str())
+            .collect();
+        let sent_poll =
+            inspect_translation_pollution(loaded.family, s_t, o_t, o_t, norm_target, &sent_dnt);
+        let sent_qual = evaluate_translation_quality(s_t, o_t, norm_target, style);
+        if !s_t.is_empty()
+            && !o_t.is_empty()
+            && !looks_like_prompt_echo(s_t, o_t)
+            && !sent_poll.needs_retry()
+            && !sent_qual.has_any_defect()
+        {
             sent_history.push((s_t.to_string(), o_t.to_string()));
             if sent_history.len() > 16 {
                 let drop_n = sent_history.len() - 16;
@@ -7835,7 +8755,26 @@ fn translate_with_model(
             )?;
             let c_t = chunk.trim();
             let o_t = out_chunk.trim();
-            if !c_t.is_empty() && !o_t.is_empty() && !looks_like_prompt_echo(c_t, o_t) {
+            let chunk_dnt: Vec<&str> = all_rules
+                .iter()
+                .filter(|r| r.do_not_translate)
+                .map(|r| r.source.as_str())
+                .collect();
+            let chunk_poll = inspect_translation_pollution(
+                loaded.family,
+                c_t,
+                o_t,
+                o_t,
+                &norm_target,
+                &chunk_dnt,
+            );
+            let chunk_qual = evaluate_translation_quality(c_t, o_t, &norm_target, style);
+            if !c_t.is_empty()
+                && !o_t.is_empty()
+                && !looks_like_prompt_echo(c_t, o_t)
+                && !chunk_poll.needs_retry()
+                && !chunk_qual.has_any_defect()
+            {
                 sent_history.push((c_t.to_string(), o_t.to_string()));
                 if sent_history.len() > 16 {
                     let drop_n = sent_history.len() - 16;
@@ -7937,10 +8876,12 @@ pub extern "C" fn fluo_load_model(model_path: *const c_char, n_gpu_layers: i32, 
         set_last_error(&last_err);
         return -4;
     };
+    let family = ModelFamily::detect(&model, &path_str);
     set_last_error("");
     *guard = Some(LoadedModel {
         model_path: path_str,
         n_ctx: safe_ctx,
+        family,
         backend,
         model,
     });
@@ -8018,5 +8959,641 @@ pub extern "C" fn fluo_free_string(ptr: *mut c_char) {
         unsafe {
             drop(CString::from_raw(ptr));
         }
+    }
+}
+
+fn json_c_string(val: &serde_json::Value) -> *mut c_char {
+    let s = serde_json::to_string(val)
+        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"json serialize failed\"}".to_string());
+    CString::new(s)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false,\"error\":\"nul byte\"}").unwrap())
+        .into_raw()
+}
+
+fn prepare_request_json_impl(req_str: &str) -> serde_json::Value {
+    let v: serde_json::Value = match serde_json::from_str(req_str) {
+        Ok(val) => val,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("Invalid JSON: {e}") }),
+    };
+    let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
+    let target_lang = v
+        .get("target_lang")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Korean");
+    let style = v.get("style").and_then(|x| x.as_str()).unwrap_or("auto");
+    let model_id = v.get("model_id").and_then(|x| x.as_str()).unwrap_or("");
+    let runtime_id = v
+        .get("runtime_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("litert-lm");
+    let glossary_hint = v
+        .get("glossary_hint")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let page_title_opt = v
+        .get("page_title")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let norm_target = normalize_target_lang(target_lang);
+    let source_lang = detect_source_lang_tag(source);
+    let (hint_title, all_rules) = parse_ios_glossary_hint(glossary_hint);
+    let effective_title = page_title_opt.or(hint_title.as_deref());
+    let seg_rules = filter_ios_glossary(source, &all_rules);
+    let glossary_sig = seg_rules
+        .iter()
+        .map(|r| format!("{}={}:{}", r.source, r.target, r.do_not_translate))
+        .collect::<Vec<_>>()
+        .join("|");
+    let glossary_hash = sha256_hex_ios(&glossary_sig);
+    let cache_key = build_ios_cache_key(
+        source,
+        model_id,
+        runtime_id,
+        IOS_PROMPT_VERSION,
+        source_lang,
+        &norm_target,
+        style,
+        &glossary_hash,
+    );
+
+    if let Some(shortcut) = glossary_exact_segment_shortcut(source, &seg_rules)
+        .or_else(|| shortcut_translation(source, &norm_target))
+    {
+        return serde_json::json!({
+            "ok": true,
+            "shortcut": shortcut,
+            "family": "shortcut",
+            "system_prompt": "",
+            "user_prompt": "",
+            "formatted_raw_prompt": "",
+            "max_output_tokens": 48,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 1,
+            "repeat_penalty": 1.0,
+            "cache_key": cache_key,
+            "source_lang": source_lang,
+            "prompt_version": IOS_PROMPT_VERSION,
+        });
+    }
+
+    let mut history_pairs: Vec<(String, String)> = Vec::new();
+    if let Some(arr) = v.get("history").and_then(|x| x.as_array()) {
+        for item in arr {
+            let s = item
+                .get("source")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let t = item
+                .get("translation")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            if !s.is_empty() && !t.is_empty() {
+                history_pairs.push((s.to_string(), t.to_string()));
+            }
+        }
+    }
+
+    let family = ModelFamily::detect_from_meta("", model_id, "");
+    let (sys_prompt, user_prompt, raw_prompt, add_bos) = build_pure_family_prompts(
+        family,
+        source,
+        &norm_target,
+        style,
+        effective_title,
+        &seg_rules,
+        &history_pairs,
+        false,
+    );
+    let src_tokens = estimate_approx_tokens(source) as u32;
+    let ctx_len = v
+        .get("context_length")
+        .and_then(|x| x.as_u64())
+        .map(|n| n as u32)
+        .unwrap_or(1024);
+    let max_out = estimate_max_output_tokens_for_prompt(src_tokens, source, &norm_target, ctx_len);
+    let (temp, top_p, top_k, rep) = family_sampling_defaults(family);
+    let family_name = match family {
+        ModelFamily::HyMt2 => "hy_mt2",
+        ModelFamily::HyMt3 => "hy_mt3",
+        ModelFamily::Qwen35 => "qwen35",
+        ModelFamily::Gemma4 => "gemma4",
+    };
+
+    serde_json::json!({
+        "ok": true,
+        "shortcut": serde_json::Value::Null,
+        "family": family_name,
+        "system_prompt": sys_prompt,
+        "user_prompt": user_prompt,
+        "formatted_raw_prompt": raw_prompt,
+        "add_bos": add_bos,
+        "max_output_tokens": max_out,
+        "temperature": temp,
+        "top_p": top_p,
+        "top_k": top_k,
+        "repeat_penalty": rep,
+        "cache_key": cache_key,
+        "source_lang": source_lang,
+        "prompt_version": IOS_PROMPT_VERSION,
+    })
+}
+
+fn postprocess_json_impl(req_str: &str) -> serde_json::Value {
+    let v: serde_json::Value = match serde_json::from_str(req_str) {
+        Ok(val) => val,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("Invalid JSON: {e}") }),
+    };
+    let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
+    let raw_output = v.get("raw_output").and_then(|x| x.as_str()).unwrap_or("");
+    let target_lang = v
+        .get("target_lang")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Korean");
+    let style = v.get("style").and_then(|x| x.as_str()).unwrap_or("auto");
+    let model_id = v.get("model_id").and_then(|x| x.as_str()).unwrap_or("");
+    let glossary_hint = v
+        .get("glossary_hint")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+
+    let norm_target = normalize_target_lang(target_lang);
+    let family = ModelFamily::detect_from_meta("", model_id, "");
+    let (_, all_rules) = parse_ios_glossary_hint(glossary_hint);
+    let seg_rules = filter_ios_glossary(source, &all_rules);
+    let dnt_terms: Vec<&str> = seg_rules
+        .iter()
+        .filter(|r| r.do_not_translate)
+        .map(|r| r.source.as_str())
+        .collect();
+
+    let mut finalized = finalize_translated_unit(family, source, &norm_target, style, raw_output);
+    apply_ios_glossary_post_enforce(source, &mut finalized, &seg_rules);
+    let poll = inspect_translation_pollution(
+        family,
+        source,
+        raw_output,
+        &finalized,
+        &norm_target,
+        &dnt_terms,
+    );
+    let quality = evaluate_translation_quality(source, &finalized, &norm_target, style);
+    let needs_retry = poll.needs_retry() || quality.has_any_defect();
+    let split_sentences = if needs_retry {
+        if poll.line_count_mismatch && count_non_empty_lines(source) >= 2 {
+            source
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        } else {
+            split_paragraph_sentences_for_refinement(source)
+                .unwrap_or_else(|| vec![source.to_string()])
+        }
+    } else {
+        Vec::new()
+    };
+
+    serde_json::json!({
+        "ok": true,
+        "translation": finalized,
+        "needs_clean_retry": needs_retry,
+        "meta_leaked": poll.meta_leaked,
+        "markers_corrupted": poll.markers_corrupted,
+        "excess_ja_cjk_residue": poll.excess_ja_cjk_residue,
+        "ja_cjk_residue_ratio": poll.ja_cjk_residue_ratio,
+        "line_count_mismatch": poll.line_count_mismatch,
+        "safe_for_history": !needs_retry,
+        "split_sentences": split_sentences,
+    })
+}
+
+fn pack_short_paragraphs_ios(items: &[(String, String, String)]) -> Vec<Vec<(String, String)>> {
+    let mut batches: Vec<Vec<(String, String)>> = Vec::new();
+    let mut current: Vec<(String, String)> = Vec::new();
+    let mut current_chars = 0usize;
+
+    for (key, text, kind) in items {
+        let trimmed = text.trim();
+        let char_len = trimmed.chars().count();
+        let eligible = kind == "paragraph"
+            && !trimmed.is_empty()
+            && !trimmed.contains('\n')
+            && char_len <= 95
+            && !trimmed.contains("<p0>");
+        if !eligible {
+            if !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
+                current_chars = 0;
+            }
+            batches.push(vec![(key.clone(), text.clone())]);
+            continue;
+        }
+        if !current.is_empty() && (current.len() >= 4 || current_chars + char_len > 200) {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        current.push((key.clone(), text.clone()));
+        current_chars += char_len;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn unpack_short_paragraph_batch_ios(
+    sources: &[String],
+    raw_output: &str,
+    norm_target: &str,
+    family: ModelFamily,
+    style: &str,
+    dnt_terms: &[&str],
+) -> Option<Vec<String>> {
+    if sources.is_empty() {
+        return Some(Vec::new());
+    }
+    let cleaned_full = clean_output_for_family(family, "", raw_output);
+    let mut out = Vec::with_capacity(sources.len());
+    let mut cursor = 0usize;
+    for (idx, src) in sources.iter().enumerate() {
+        let open_tag = format!("<p{idx}>");
+        let close_tag = format!("</p{idx}>");
+        let rel_open = cleaned_full[cursor..].find(&open_tag)?;
+        let body_start = cursor + rel_open + open_tag.len();
+        let rel_close = cleaned_full[body_start..].find(&close_tag)?;
+        let body_end = body_start + rel_close;
+        let body = cleaned_full[body_start..body_end].trim();
+        if body.is_empty() {
+            return None;
+        }
+        let poll = inspect_translation_pollution(family, src, body, body, norm_target, dnt_terms);
+        if poll.markers_corrupted || poll.meta_leaked || poll.excess_ja_cjk_residue {
+            return None;
+        }
+        let finalized = finalize_translated_unit(family, src, norm_target, style, body);
+        if finalized.trim().is_empty() {
+            return None;
+        }
+        out.push(finalized);
+        cursor = body_end + close_tag.len();
+    }
+    // Reject extra unexpected <pN> tag after expected items
+    let extra_tag = format!("<p{}>", sources.len());
+    if cleaned_full[cursor..].contains(&extra_tag) {
+        return None;
+    }
+    Some(out)
+}
+
+#[no_mangle]
+pub extern "C" fn fluo_prepare_translation_request(request_json: *const c_char) -> *mut c_char {
+    let Some(req_str) = cstr_to_string(request_json) else {
+        return json_err("Invalid UTF-8 request JSON");
+    };
+    json_c_string(&prepare_request_json_impl(&req_str))
+}
+
+#[no_mangle]
+pub extern "C" fn fluo_postprocess_translation(request_json: *const c_char) -> *mut c_char {
+    let Some(req_str) = cstr_to_string(request_json) else {
+        return json_err("Invalid UTF-8 request JSON");
+    };
+    json_c_string(&postprocess_json_impl(&req_str))
+}
+
+#[no_mangle]
+pub extern "C" fn fluo_pack_short_paragraph_batch(segments_json: *const c_char) -> *mut c_char {
+    let Some(req_str) = cstr_to_string(segments_json) else {
+        return json_err("Invalid UTF-8 segments JSON");
+    };
+    let arr: Vec<serde_json::Value> = match serde_json::from_str(&req_str) {
+        Ok(v) => v,
+        Err(e) => return json_err(&format!("Invalid segments JSON: {e}")),
+    };
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let key = entry
+            .get("key")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let text = entry
+            .get("text")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kind = entry
+            .get("kind")
+            .and_then(|x| x.as_str())
+            .unwrap_or("paragraph")
+            .to_string();
+        if !key.is_empty() && !text.trim().is_empty() {
+            items.push((key, text, kind));
+        }
+    }
+    let packed = pack_short_paragraphs_ios(&items);
+    let out_batches: Vec<serde_json::Value> = packed
+        .into_iter()
+        .map(|batch| {
+            let keys: Vec<String> = batch.iter().map(|(k, _)| k.clone()).collect();
+            let sources: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
+            let packed_prompt = if batch.len() > 1 {
+                batch
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, t))| format!("<p{i}>{t}</p{i}>"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                batch[0].1.clone()
+            };
+            serde_json::json!({
+                "keys": keys,
+                "sources": sources,
+                "is_batch": batch.len() > 1,
+                "packed_text": packed_prompt,
+            })
+        })
+        .collect();
+    json_c_string(&serde_json::json!({ "ok": true, "batches": out_batches }))
+}
+
+#[no_mangle]
+pub extern "C" fn fluo_unpack_short_paragraph_batch(
+    batch_output_json: *const c_char,
+) -> *mut c_char {
+    let Some(req_str) = cstr_to_string(batch_output_json) else {
+        return json_err("Invalid UTF-8 batch output JSON");
+    };
+    let v: serde_json::Value = match serde_json::from_str(&req_str) {
+        Ok(val) => val,
+        Err(e) => return json_err(&format!("Invalid batch output JSON: {e}")),
+    };
+    let sources: Vec<String> = v
+        .get("sources")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let raw_output = v.get("raw_output").and_then(|x| x.as_str()).unwrap_or("");
+    let target_lang = v
+        .get("target_lang")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Korean");
+    let model_id = v.get("model_id").and_then(|x| x.as_str()).unwrap_or("");
+    let style = v.get("style").and_then(|x| x.as_str()).unwrap_or("auto");
+    let glossary_hint = v
+        .get("glossary_hint")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let norm_target = normalize_target_lang(target_lang);
+    let family = ModelFamily::detect_from_meta("", model_id, "");
+    let (_, all_rules) = parse_ios_glossary_hint(glossary_hint);
+    let dnt_terms: Vec<&str> = all_rules
+        .iter()
+        .filter(|r| r.do_not_translate)
+        .map(|r| r.source.as_str())
+        .collect();
+
+    match unpack_short_paragraph_batch_ios(
+        &sources,
+        raw_output,
+        &norm_target,
+        family,
+        style,
+        &dnt_terms,
+    ) {
+        Some(translations) => json_c_string(&serde_json::json!({
+            "ok": true,
+            "fallback_required": false,
+            "translations": translations,
+        })),
+        None => json_c_string(&serde_json::json!({
+            "ok": true,
+            "fallback_required": true,
+            "translations": [],
+        })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ios_cache_key_separation() {
+        let k_gemma = build_ios_cache_key(
+            "Hello world",
+            "gemma-4-E2B-it.litertlm",
+            "litert-lm",
+            IOS_PROMPT_VERSION,
+            "en",
+            "Korean",
+            "auto",
+            "gh1",
+        );
+        let k_hymt3 = build_ios_cache_key(
+            "Hello world",
+            "Hy-MT3-1.8B-Q4_K_M.gguf",
+            "llama-cpp",
+            IOS_PROMPT_VERSION,
+            "en",
+            "Korean",
+            "auto",
+            "gh1",
+        );
+        let k_src_lang = build_ios_cache_key(
+            "Hello world",
+            "gemma-4-E2B-it.litertlm",
+            "litert-lm",
+            IOS_PROMPT_VERSION,
+            "ja",
+            "Korean",
+            "auto",
+            "gh1",
+        );
+        let k_gloss = build_ios_cache_key(
+            "Hello world",
+            "gemma-4-E2B-it.litertlm",
+            "litert-lm",
+            IOS_PROMPT_VERSION,
+            "en",
+            "Korean",
+            "auto",
+            "gh2",
+        );
+        assert_ne!(k_gemma, k_hymt3);
+        assert_ne!(k_gemma, k_src_lang);
+        assert_ne!(k_gemma, k_gloss);
+        assert_eq!(k_gemma.len(), 64);
+    }
+
+    #[test]
+    fn test_ios_cabi_prepare_and_postprocess() {
+        let req = serde_json::json!({
+            "source": "「[[0|アルカディア]]の結界が発動した。」[[img0]]",
+            "target_lang": "Korean",
+            "style": "novel",
+            "model_id": "gemma-4-E2B-it.litertlm",
+            "runtime_id": "litert-lm",
+            "page_title": "Test Novel",
+            "glossary_hint": "アルカディア\tアルカディア",
+            "history": [
+                { "source": "彼は静かに剣を抜いた。", "translation": "그는 조용히 검을 뽑았다." }
+            ],
+            "context_length": 1024
+        });
+        let prep = prepare_request_json_impl(&req.to_string());
+        assert_eq!(prep["ok"], true);
+        assert_eq!(prep["family"], "gemma4");
+        assert!(prep["system_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("polite vs. casual"));
+        assert!(prep["system_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("proper nouns consistent"));
+        assert!(prep["user_prompt"].as_str().unwrap().contains("[[0|"));
+        assert!(prep["user_prompt"].as_str().unwrap().contains("[[img0]]"));
+
+        let qwen_req = serde_json::json!({
+            "source": "Hello [[0|world]].",
+            "target_lang": "Korean",
+            "style": "auto",
+            "model_id": "Qwen3.5-2B-Q4_K_M.gguf",
+            "runtime_id": "llama-cpp",
+            "page_title": "Guide",
+            "history": [{ "source": "Previous sentence.", "translation": "이전 문장." }]
+        });
+        let qwen_prep = prepare_request_json_impl(&qwen_req.to_string());
+        assert_eq!(qwen_prep["family"], "qwen35");
+        let qwen_user = qwen_prep["user_prompt"].as_str().unwrap();
+        assert!(qwen_user.contains("<context>"));
+        assert!(qwen_user.contains("<source>"));
+        assert!(!qwen_user.contains("[Background Information]"));
+        assert!(qwen_prep["formatted_raw_prompt"]
+            .as_str()
+            .unwrap()
+            .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n"));
+
+        let post_ok = postprocess_json_impl(
+            &serde_json::json!({
+                "source": "See [[0|link]] and [[img0]].",
+                "raw_output": "<thought>check</thought>\n번역: [[0|링크]]와 [[img0]]를 확인하세요.",
+                "target_lang": "Korean",
+                "style": "auto",
+                "model_id": "gemma-4-E2B-it.litertlm"
+            })
+            .to_string(),
+        );
+        assert_eq!(post_ok["ok"], true);
+        assert_eq!(
+            post_ok["translation"],
+            "[[0|링크]]와 [[img0]]를 확인하세요."
+        );
+        assert_eq!(post_ok["needs_clean_retry"], false);
+        assert_eq!(post_ok["safe_for_history"], true);
+
+        let post_leak = postprocess_json_impl(
+            &serde_json::json!({
+                "source": "アルカディアの魔法が発動した。",
+                "raw_output": "[Background Information]\nアルカディアの魔法が発動した。",
+                "target_lang": "Korean",
+                "style": "novel",
+                "model_id": "Qwen3.5-2B-Q4_K_M.gguf"
+            })
+            .to_string(),
+        );
+        assert_eq!(post_leak["meta_leaked"], true);
+        assert_eq!(post_leak["excess_ja_cjk_residue"], true);
+        assert_eq!(post_leak["needs_clean_retry"], true);
+        assert_eq!(post_leak["safe_for_history"], false);
+    }
+
+    #[test]
+    fn test_ios_short_paragraph_batching_and_fallback() {
+        let items = vec![
+            ("k0".into(), "First short line.".into(), "paragraph".into()),
+            ("k1".into(), "Second [[0|line]].".into(), "paragraph".into()),
+            (
+                "k2".into(),
+                "Third [[img0]] line.".into(),
+                "paragraph".into(),
+            ),
+            ("h0".into(), "Chapter Title".into(), "heading".into()),
+        ];
+        let packed = pack_short_paragraphs_ios(&items);
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0].len(), 3);
+        assert_eq!(packed[1].len(), 1);
+
+        let sources = vec![
+            "First short line.".into(),
+            "Second [[0|line]].".into(),
+            "Third [[img0]] line.".into(),
+        ];
+        let good = unpack_short_paragraph_batch_ios(
+            &sources,
+            "<p0>첫 번째 짧은 줄.</p0>\n<p1>두 번째 [[0|줄]].</p1>\n<p2>세 번째 [[img0]] 줄.</p2>",
+            "Korean",
+            ModelFamily::Gemma4,
+            "auto",
+            &[],
+        );
+        assert!(good.is_some());
+        assert_eq!(good.unwrap().len(), 3);
+
+        // Missing </p2> tag must trigger fallback (None)
+        let bad_count = unpack_short_paragraph_batch_ios(
+            &sources,
+            "<p0>첫 번째 줄.</p0>\n<p1>두 번째 [[0|줄]].</p1>",
+            "Korean",
+            ModelFamily::Gemma4,
+            "auto",
+            &[],
+        );
+        assert!(bad_count.is_none());
+
+        // Dropped inline marker [[img0]] must trigger fallback (None)
+        let bad_marker = unpack_short_paragraph_batch_ios(
+            &sources,
+            "<p0>첫 번째 줄.</p0>\n<p1>두 번째 [[0|줄]].</p1>\n<p2>세 번째 줄.</p2>",
+            "Korean",
+            ModelFamily::Gemma4,
+            "auto",
+            &[],
+        );
+        assert!(bad_marker.is_none());
+    }
+
+    #[test]
+    fn test_ios_dynamic_max_tokens_and_hymt3_line_mismatch() {
+        assert_eq!(
+            estimate_max_output_tokens_for_prompt(10, "hi", "Korean", 1024),
+            48
+        );
+        assert_eq!(
+            estimate_max_output_tokens_for_prompt(100, "long", "Korean", 1024),
+            240
+        );
+        let rep = inspect_translation_pollution(
+            ModelFamily::HyMt3,
+            "Line A.\nLine B.",
+            "줄 A와 B.",
+            "줄 A와 B.",
+            "Korean",
+            &[],
+        );
+        assert!(rep.line_count_mismatch);
+        assert!(rep.needs_retry());
     }
 }
