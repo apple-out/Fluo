@@ -609,9 +609,9 @@ final class BrowserStore: ObservableObject {
     @Published var translationError: String?
     private var isManualFullPageTranslating = false
     private var lazyViewportTask: Task<Void, Never>?
-    private var pausedLazyTabId: String?
+    private var pausedLazyTabId: UUID?
     private var cachedExtractedSegments: [String: (key: String, text: String, kind: String)] = [:]
-    private var cachedExtractedTabId: String = ""
+    private var cachedExtractedTabId: UUID?
 
     @Published var closedTabs: [(url: String, title: String)] = []
 
