@@ -103,3 +103,36 @@
 ### ③ 자가 수정 사항
 - Windows `ios/rust-core` 초기 컴파일에서 `IosGlossaryRule.dnt` → `do_not_translate` 필드명 및 `build_pure_family_prompts` 슬라이스 타입(`&[&IosGlossaryRule]`) 불일치 9건 즉시 수정 후 전체 통과.
 - `text::cache_key`, `build_prompt_ext`, `clean_translation_output` 레거시 함수 `#[allow(dead_code)]` 정리.
+
+---
+
+## Step 2: iOS 교체 가능 런타임 추상화 & `LiteRT-LM` (Gemma 4 E2B) 구현
+
+### ① 핵심 변경점
+- **SPM & CI 연동**
+  - `ios/project.yml`: `LiteRTLM` SPM 패키지(`https://github.com/google-ai-edge/LiteRT-LM`, `from: 0.21.0`) 선언 및 `FluoIOS` 타겟 의존성 추가.
+  - `.github/workflows/ios-build.yml`: `xcodebuild`에 `-clonedSourcePackagesDirPath build/SourcePackages` 추가.
+- **교체 가능 런타임 계층 (`ios/FluoIOS/Runtime/`)**
+  - `TranslationRuntime.swift`: `RuntimeKind` (`.liteRTLM`, `.llamaCpp`, `.coreMLANE`), `RuntimeGenerationOptions`, `TranslationRuntime` 프로토콜(`load`, `unload`, `generate`, `cancelCurrent`, `notifyBatchCompleted`, `isLoaded`).
+  - `LlamaCppRuntime.swift`: 기존 `llama-cpp-2` C-ABI 경로 래핑(A/B 비교 및 폴백 유지).
+  - `CoreMLANERuntime.swift`: Plan B Core ML ANE 예약 스텁.
+  - `LiteRTLMRuntime.swift`: `#if canImport(LiteRTLM)` 조건부 컴파일로 공식 `v0.21.0` API 적용.
+    - 순수 텍스트 전용(`backend: .gpu`, `visionBackend: nil`, `audioBackend: nil`, GPU 실패 시 `.cpu()` 폴백).
+    - `ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)`을 `ConversationConfig` 및 `sendMessageStream` 양쪽에 고정.
+    - 컴파일 캐시 경로 `Library/Caches/LiteRTCache`(백업 제외).
+    - `Message("")` 빈 문자열 트랩 방어(`nil` 전달).
+    - 배치 완료 또는 KV 점유율 70%(`getTokenCount()`) 도달 시 세션 자동 리셋, `cancel()` 후 `close()` 처리.
+    - `#else` 스텁으로 SPM 미링크 환경에서도 안전하게 컴파일 가능.
+- **오케스트레이터 & Jetsam 방어 (`ios/FluoIOS/TranslationEngine.swift`)**
+  - 런타임/모델/컨텍스트 전환 시 반드시 기존 인스턴스 `await unload()` 완료 후 신규 로드.
+  - `.liteRTLM` 경로는 `fluo_prepare_translation_request` → `runtime.generate` → `fluo_postprocess_translation` C-ABI 파이프라인 연동(오염/마커 손상/잔존 시 세션 리셋 + 클린 단일 문장 재시도, 클린 출력만 `pageHistory` 적재).
+  - `CryptoKit` SHA-256 기반 캐시 키에 `runtime_id` + `model_id` + `prompt_version` + `source_lang` + `target_lang` + `style` + `glossary_hash` 전부 포함.
+- **카탈로그 & HTTP Range 이어받기 다운로더 (`ios/FluoIOS/ModelCatalog.swift`, `FeatureSheets.swift`)**
+  - 검증된 `gemma-4-E2B-it.litertlm` (`2,481,831,936` B, SHA-256 `3bbd6af6...`) 및 NPU 대기 참조 `gemma-4-E2B-it_coreai_4k.litertlm` (`3,193,123,456` B, SHA-256 `b2fd0e7f...`, `requiresNPURuntime: true`) 추가.
+  - `URLSessionDataDelegate` 스트리밍 `.part` 파일 저장 + HTTP `Range: bytes=<offset>-` 이어받기 + `416` 자동 초기화 + 정확한 바이트 크기 및 스트리밍 SHA-256 검증 + 손상 `.part` 자동 삭제.
+  - `FeatureSheets.swift`: 6GB 이하 RAM 기기(`physicalMemory < 7.2GB`)에서 `Gemma 4 E2B` / `8gb` 모델 선택 시 주황색 경고 배지 표시, NPU 대기 모델 배지 및 이어받기 버튼 표시.
+
+### ② 검증 결과
+- 정적 C-ABI 심볼 교차검증: Swift → `fluo_ios_core.h` → `ios/rust-core/src/lib.rs` 10개 심볼 100% 일치 확인.
+- `ios/project.yml` SPM 문법 및 `.github/workflows/ios-build.yml` 경로 정합성 확인.
+- Mac/Xcode 미보유 환경이므로 실제 `xcodebuild` / `LiteRTLM` 링크 검증은 최종 체크리스트에 명시.

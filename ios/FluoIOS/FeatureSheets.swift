@@ -2608,12 +2608,43 @@ struct SettingsSheet: View {
 
                         ForEach(ModelCatalog.specs) { spec in
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(spec.displayName).font(.subheadline.weight(.semibold))
+                                HStack(spacing: 6) {
+                                    Text(spec.displayName).font(.subheadline.weight(.semibold))
+                                    Text(spec.runtimeKind == .liteRTLM ? "LiteRT-LM" : "GGUF")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(FluoThemeTokens.indigo.opacity(0.22))
+                                        .clipShape(Capsule())
+                                }
                                 Text(spec.subtitle).font(.caption).foregroundStyle(.secondary)
+
+                                if spec.requiresNPURuntime {
+                                    Label(
+                                        "NPU 런타임 대기 (현재 SDK 미지원)",
+                                        systemImage: "clock.badge.exclamationmark"
+                                    )
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                } else if ModelCatalog.isSixGBOrLessDevice && (spec.family == "gemma4" || spec.ramTier == "8gb") {
+                                    Label(
+                                        spec.experimentalWarning ?? "6GB RAM 기기 · 메모리 경고(Jetsam 주의)",
+                                        systemImage: "exclamationmark.triangle.fill"
+                                    )
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                } else if let warn = spec.experimentalWarning {
+                                    Label(warn, systemImage: "info.circle")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
 
                                 if let pct = catalog.downloadProgress[spec.id] {
                                     HStack {
                                         ProgressView(value: pct).tint(FluoThemeTokens.indigo)
+                                        Text("\(Int(pct * 100))%")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                         Button(t("set.cancel")) { catalog.cancelDownload(spec.id) }
                                             .font(.caption)
                                     }
@@ -2637,8 +2668,8 @@ struct SettingsSheet: View {
                                         .buttonStyle(.borderless)
                                         .font(.caption)
                                     }
-                                } else {
-                                    Button(t("set.download")) {
+                                } else if !spec.requiresNPURuntime {
+                                    Button(catalog.partialBytes(for: spec.id) > 0 ? "이어받기" : t("set.download")) {
                                         catalog.startDownload(spec)
                                     }
                                     .buttonStyle(.borderedProminent)

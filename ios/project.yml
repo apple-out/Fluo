@@ -3,6 +3,10 @@ options:
   bundleIdPrefix: com.appleout
   deploymentTarget:
     iOS: "16.0"
+packages:
+  LiteRTLM:
+    url: https://github.com/google-ai-edge/LiteRT-LM
+    from: 0.21.0
 targets:
   FluoIOS:
     type: application
@@ -33,6 +37,8 @@ targets:
         CODE_SIGNING_ALLOWED: "NO"
         ENABLE_BITCODE: "NO"
     dependencies:
+      - package: LiteRTLM
+        product: LiteRTLM
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: Accelerate.framework
