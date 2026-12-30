@@ -1,0 +1,71 @@
+# Fluo v0.1.2 온디바이스 번역 고도화 & iOS LiteRT-LM 전환 작업 일지
+
+- **작업 브랜치**: `feat/fluo-litert-gemma4-upgrade`
+- **실행 모드**: 완전 자율 실행 (AFK, `Step 0` → `Step 4`)
+- **원격/파괴적 명령 금지**: `git push`, `git reset --hard`, `git clean -fd`, `git checkout -- .` 미사용
+- **기존 미커밋 작업 보존**: 브랜치 생성 시 기존 워킹 트리의 `ios/FluoIOS/ModelCatalog.swift`, `ios/rust-core/src/lib.rs`, `tauri-app/src-tauri/src/hy_mt2.rs` (이전 단계의 다중 모델 패밀리 베이스라인) 보존, 미추적 문서/바이너리 파일은 스테이징하지 않음.
+
+---
+
+## Step 0: 코드베이스 진단 및 외부 SDK/모델 사전 검증
+
+### ① 확인된 외부 SDK / 모델 사실
+1. **iOS 빌드 타겟 (`ios/project.yml`, `.github/workflows/ios-build.yml`)**
+   - Minimum Deployment Target: `iOS 16.0` (`IPHONEOS_DEPLOYMENT_TARGET = 16.0`)
+   - Swift Version: `5.9`
+   - 프로젝트 생성 도구: `XcodeGen` (`ios/project.yml`)
+   - GitHub Actions CI: `macos-26` + `Xcode 26+` (`iOS 26 SDK`), `CODE_SIGNING_ALLOWED=NO` 미서명 IPA 빌드
+2. **공식 SPM 패키지 `https://github.com/google-ai-edge/LiteRT-LM` (`LiteRTLM`)**
+   - 최신 안정 릴리즈 태그: **`v0.21.0`** (`2026-12-17`, `swift-tools-version: 5.9`, `.iOS(.v15)` 지원 → `iOS 16.0` / `Swift 5.9`와 즉시 호환)
+   - 사전 빌드 바이너리 타겟: `CLiteRTLM.xcframework.zip` (`v0.21.0`)
+   - 검증된 Swift API 시그니처 (`v0.21.0` `swift/` 소스 기준):
+     - `Backend`: `.cpu(threadCount: Int? = nil)` 및 `.gpu` **두 케이스만 존재** (`.npu` 케이스는 `v0.21.0` 및 `nightly 0.22.0-20261229` 모두 미노출). iOS에서 `backend: nil`은 CPU 기본값이므로 **반드시 `backend: .gpu` 명시** 필요. `visionBackend: nil`, `audioBackend: nil`로 두어 비전/오디오 실행기 로드 생략.
+     - `try EngineConfig(modelPath: String, backend: Backend? = nil, visionBackend: Backend? = nil, audioBackend: Backend? = nil, maxNumTokens: Int? = nil, cacheDir: String? = nil, loraRank: Int? = nil, audioLoraRank: Int? = nil, activationDataType: ActivationDataType? = nil, speculativeDecodingConfig: SpeculativeDecodingConfig? = nil)`
+     - `public actor Engine`: `init(engineConfig:)`, `try await engine.initialize()`, `try await engine.createConversation(with config: ConversationConfig? = nil) throws -> Conversation`
+     - `ConversationConfig(systemMessage: Message? = nil, initialMessages: [Message] = [], tools: [ToolProtocol] = [], samplerConfig: SamplerConfig? = nil, ..., thinkingConfig: ThinkingConfig? = nil, automaticToolCalling: Bool = true, ...)`
+       - 주의: `Message("")`는 빈 콘텐츠 `precondition` 트랩이 발생하므로 `systemPrompt`가 비어 있지 않을 때만 `Message(systemPrompt, role: .system)` 전달.
+     - `try SamplerConfig(topK: Int, topP: Float, temperature: Float, seed: Int = 0)` (`topK > 0` 필수)
+     - `ThinkingConfig(enableThinking: Bool = true, thinkingTokenBudget: Int = -1)` → Thinking 완전 비활성화: `ThinkingConfig(enableThinking: false, thinkingTokenBudget: 0)`
+     - `RepetitionPenaltyConfig(repetitionPenalty: Float? = nil, presencePenalty: Float? = nil, frequencyPenalty: Float? = nil, windowSize: Int? = nil)`
+     - 스트리밍/취소: `conversation.sendMessageStream(_ message: Message, ..., repetitionPenaltyConfig: RepetitionPenaltyConfig? = nil, ..., maxOutputTokens: Int? = nil, thinkingConfig: ThinkingConfig? = nil) -> AsyncThrowingStream<Message, Error>`
+       - 마지막 청크는 `chunk.finishReason != nil`로 종료 표시.
+       - `try conversation.cancel()`은 활성 스트림(`sendMessageStream`)을 취소하고 대화를 `isAlive == false` 상태로 전환하므로 이후 반드시 `conversation.close()` 호출 후 새 `Conversation` 생성 필요.
+       - `try conversation.getTokenCount() -> Int`로 현재 KV 캐시 토큰 점유율 조회 가능.
+3. **Hugging Face `litert-community/gemma-4-E2B-it-litert-lm` (공개 비인증 저장소)**
+   - 기본 GPU용: `gemma-4-E2B-it.litertlm`
+     - URL: `https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm?download=true`
+     - 크기: `2,481,831,936` bytes (~2.31 GB)
+     - SHA-256: `3bbd6af6e175fec302cf1a0ebbbf13a0dd15a446215e20abec980042d9f27415`
+     - 공식 iPhone 17 Pro GPU 벤치마크: Prefill `2,878 tok/s`, Decode `56.5 tok/s`, TTFT `0.3s`, CPU/GPU 메모리 `~1,450 MB`
+   - 선택적 CoreAI/NPU 4k 참조용: `gemma-4-E2B-it_coreai_4k.litertlm`
+     - URL: `https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it_coreai_4k.litertlm?download=true`
+     - 크기: `3,193,123,456` bytes (~2.97 GB)
+     - SHA-256: `b2fd0e7f8e1c13ff99b4046b1d6184595e8ad607c71ad8dba1b46f08c858293e`
+     - 현재 `LiteRTLM` Swift SDK에 `Backend.npu`가 미노출이므로 UI에서 안내 배지와 함께 게이트 처리.
+
+### ② 코드베이스 진단 요약
+- **캐시 키 결함**:
+  - iOS `TranslationEngine.makeCacheKey`: `v11|\(targetLanguage)|\(style)|\(trimmed)`로 `model_id`, `runtime_id`, `prompt_version`, `source_lang`, `glossary_hash` 전부 누락.
+  - PC `text::cache_key` / `lib.rs`: `settings.model.trim()`과 `glossary_hash`는 포함되었으나 `runtime_id`(예: `llama-cpp`) 및 `source_lang`이 미포함, 또한 탭 복원용 `page_translations` 테이블은 `(url, source_hash, target_language, style)` 키만 사용하여 모델 전환 시 오염 가능.
+- **`[Background Information]` 오염 및 캡핑**:
+  - PC `push_history_pair` 및 iOS `sent_history.push`에서 재시도/경고/검증 실패 판정된 출력까지 적재될 여지가 있었음.
+  - 명시적 토큰 캡핑(모바일 최근 1~2문장 / ~120토큰, PC 최근 2~3문장 / ~200토큰)과 `Topic:` 제목 단어 치환 금지 안내 보강 필요.
+- **모델 패밀리별 결함**:
+  - `Qwen 3.5`: 대괄호 헤더(`[Background Information]`, `[Source Text]`) 대신 `<context>...</context>` / `<source>...</source>` XML 격리 및 빈 `<think>\n\n</think>\n` 프리필 필요.
+  - `Hy-MT3`: `temp = 0.1`, `top_p = 0.85`, `top_k = 20`, `repeat_penalty = 1.05` 및 다중 라인 수 불일치 시 단일 문장/줄 단위 폴백 재번역 필요.
+  - `Gemma 4`: 시스템 프롬프트에 순수 번역문 전용, 대화문 존댓말/반말 일관성, 고유명사 표기 일관성 규칙 고정 필요.
+- **DOM / 스크립트 구조**:
+  - `content_extract.js`에 이미 `IntersectionObserver` + `window.__tbGetViewportOrder()`가 구현되어 있어, 이를 확장해 `__tbGetViewportSlice(bufferScreens)` 및 디바운스 `viewport-changed` 메시지를 추가하면 PC 호환성을 깨뜨리지 않고 iOS 지연 큐를 연결할 수 있음.
+  - `inline_translate.js`는 현재 배치 적용마다 `document.querySelectorAll("[data-rb-inline-key]")` 전체 스캔과 `style.textContent` 재할당을 수행하므로 대상 노드 최소 갱신으로 최적화 가능.
+- **빌드 환경 메모**:
+  - Windows의 실제 Ninja 경로는 `C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe` (`\Common7\IDE\` 포함).
+  - 현재 실행 환경은 Windows이므로 `xcodebuild` / Swift 컴파일러는 실행 불가 → Rust 코어(`ios/rust-core`, `tauri-app/src-tauri`)는 실제 `cargo check` / `cargo test`로 검증하고 Swift는 정적 교차검증 + Mac/Xcode 체크리스트로 마감.
+
+### ③ 실행한 커맨드 & 결과
+- `git checkout -b feat/fluo-litert-gemma4-upgrade`: 성공 (기존 수정 파일 보존)
+- GitHub API / Hugging Face API 조회: `LiteRT-LM v0.21.0` 및 `gemma-4-E2B-it.litertlm` 해시·용량 확인 완료
+- 초기 `ios/rust-core` `cargo check`: Ninja 경로 오기재(`\Common7\IDE\` 누락)로 실패 → Step 1에서 올바른 경로로 수정해 검증 예정.
+
+### ④ 복귀 후 확인 포인트
+- `git log main..HEAD --oneline`으로 Step 0~4 커밋 검토 가능.
+- 실제 `LiteRT-LM` SPM 링크 및 GPU/발열/메모리 측정은 Mac/Xcode + iPhone 실기에서 진행 필요.
